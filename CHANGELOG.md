@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v0.20.1 (2026-11-28)
+
+### Bug Fixes
+
+- Build macOS arm64 wheels on macos-15
+  ([`b22107f`](https://github.com/AresSC2/cython-extensions-sc2/commit/b22107fbd27e46c6c0da0922b2db9c7e2b9f7213))
+
+
 ## v0.20.0 (2026-11-28)
 
 ### Features
