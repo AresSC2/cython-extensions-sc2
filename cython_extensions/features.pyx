@@ -9,9 +9,12 @@ Three modalities, collected from a ``python-sc2`` ``BotAI`` instance:
   lives in ``entity_categorical`` as integer indices (``0`` = none/unknown)
   meant to be embedded downstream. This mirrors the AlphaStar raw
   interface and DI-Star ``entity_list``: no one-hot expansion here.
-* **spatial** — ``(C, 128, 128)`` map stack: static terrain planes plus
-  unit-density / hp-mass *minimap feature layers* (PySC2-style inputs, same
-  role as AlphaStar's seven minimap planes). The learned scatter connection
+* **spatial** — ``(C, H, W)`` map stack (default 128x128, any size): terrain
+  planes plus unit-density / hp-mass *minimap feature layers* (PySC2-style
+  inputs, same role as AlphaStar's seven minimap planes). Only the playable
+  area is mapped, with one scale for both axes (top-left aligned, short side
+  zero-padded), and grids are area-averaged so a cell holds e.g. the share
+  of it that is pathable. The learned scatter connection
   itself (transformer embeddings → map cells) lives in the model, not here:
   ``entity_positions`` + ``entity_mask`` are its inputs (see the private
   note ``notes/scatter_connection.md`` for the reference op).
@@ -25,7 +28,10 @@ vespene, small-field variants excepted) mirroring AlphaStar's
 ``INITIAL_RESOURCE_CONTENTS``.
 
 All spatial planes are ``float32`` in ``[0, 1]`` and already masked to the
-playable area. ``entity_mask`` marks real rows (``1.0``) vs padding.
+playable area. Entity x/y are measured from the playable area's corner and
+divided by its longer side; ``entity_positions`` are the same rescaled to the
+spatial grid (cell ``int(p * size)``), identical for square sizes.
+``entity_mask`` marks real rows (``1.0``) vs padding.
 ``unit_tags[i]`` is the game tag of entity row ``i``.
 """
 from dataclasses import dataclass
@@ -35,7 +41,7 @@ import numpy as np
 
 cimport numpy as cnp
 
-from libc.math cimport cos, log, sin
+from libc.math cimport ceil, cos, floor, log, log1p, sin
 from sc2.ids.ability_id import AbilityId
 from sc2.ids.buff_id import BuffId
 from sc2.ids.unit_typeid import UnitTypeId
@@ -125,11 +131,11 @@ ENTITY_CAT_DIM = 24
 
 SPATIAL_CHANNEL_NAMES = [
     "height",          # 0: min-max normalised terrain height
-    "pathable",        # 1: pathing grid as exposed by python-sc2
-    "placement",       # 2: placement grid as exposed by python-sc2
-    "playable",        # 3: playable-area mask
-    "visibility",      # 4: 0=hidden, 0.5=fogged, 1=visible
-    "creep",           # 5: zerg creep presence
+    "pathable",        # 1: pathable share of cell (refreshed every step)
+    "placement",       # 2: buildable share of cell (start-of-game grid)
+    "playable",        # 3: share of cell inside the playable area
+    "visibility",      # 4: mean of 0=hidden, 0.5=fogged, 1=visible
+    "creep",           # 5: creep share of cell
     "power",           # 6: protoss psionic-matrix coverage (from sources)
     "rel_self",        # 7: binary presence, own units
     "rel_ally",        # 8: binary presence, allied units
@@ -223,6 +229,9 @@ cdef double SCALE_ORDER_LENGTH = 8.0
 cdef double SCALE_KILLED = 10000.0
 cdef double SCALE_VALUE_WIDE = 50000.0
 cdef double TWO_PI = 6.283185307179586
+# log1p of the spatial scales: denominators of the log-normalised planes.
+cdef double LOG_DENSITY = log1p(SCALE_DENSITY)
+cdef double LOG_CELL_HP = log1p(SCALE_CELL_HP)
 
 
 # -----------------------------------------------------------------------------
@@ -285,17 +294,6 @@ cpdef tuple _unit_pos_2d(u):
     return (u._proto.pos.x, u._proto.pos.y)
 
 
-cpdef tuple _normalize_pos(double x, double y, double map_width, double map_height):
-    """Normalise map coordinates to ``[0, 1]``."""
-    cdef double denom_x = map_width - 1.0
-    cdef double denom_y = map_height - 1.0
-    if denom_x < 1.0:
-        denom_x = 1.0
-    if denom_y < 1.0:
-        denom_y = 1.0
-    return x / denom_x, y / denom_y
-
-
 cpdef _pad_to_length(object arr, int target_len):
     """Pad ``arr`` along axis 0 with zeros up to ``target_len``."""
     cdef tuple shp = tuple(np.shape(arr))
@@ -330,38 +328,163 @@ cpdef cnp.ndarray _ensure_hw_grid(
     raise ValueError(f"{name} has shape {(g0, g1)}, expected {(h, w)} or {(w, h)}.")
 
 
-cpdef cnp.ndarray _resize_nearest(cnp.ndarray stack, tuple size):
-    """Nearest-neighbour resize of a ``(C, H, W)`` stack.
+cdef inline object _u8_grid(object pixel_map, double map_width,
+                            double map_height, str name):
+    """python-sc2 ``PixelMap`` data as an ``(H, W)`` uint8 array (no copy
+    for the uint8 grids python-sc2 builds)."""
+    return _ensure_hw_grid(
+        np.asarray(pixel_map.data_numpy, dtype=np.uint8),
+        map_width, map_height, name,
+    )
 
-    Nearest (not bilinear) is deliberate: binary masks, presence planes and
-    density counts must not bleed fractional ghosts into neighbours.
+
+ctypedef fused grid_t:
+    cnp.uint8_t
+    cnp.float32_t
+
+
+cdef class _Frame:
+    """Per-size resampling frame, built once by ``Features._frame``.
+
+    ``scale`` is grid cells per world unit, the same on both axes. Each axis
+    has banded area weights: target cell ``t`` reads ``cnt[t]`` crop cells
+    from ``start[t]`` with weights ``w[t, k]``. ``static3`` holds the
+    resampled height, placement and playable planes; ``tmp`` is scratch.
     """
-    cdef cnp.ndarray[cnp.float32_t, ndim=3] src = np.ascontiguousarray(
-        stack, dtype=np.float32
-    )
-    cdef int c = src.shape[0]
-    cdef int h = src.shape[1]
-    cdef int w = src.shape[2]
-    cdef int new_h = size[0]
-    cdef int new_w = size[1]
-    if (h, w) == (new_h, new_w):
-        return src
+    cdef readonly double scale
+    cdef cnp.int32_t[::1] ys, yc, xs, xc
+    cdef cnp.float32_t[:, ::1] yw, xw, tmp
+    cdef cnp.float32_t[:, :, ::1] static3
 
-    cdef cnp.ndarray[cnp.int64_t, ndim=1] ys = (
-        (np.arange(new_h, dtype=np.float64) * h / new_h).astype(np.int64)
-    )
-    cdef cnp.ndarray[cnp.int64_t, ndim=1] xs = (
-        (np.arange(new_w, dtype=np.float64) * w / new_w).astype(np.int64)
-    )
-    np.clip(ys, 0, h - 1, out=ys)
-    np.clip(xs, 0, w - 1, out=xs)
-    return np.ascontiguousarray(src[:, ys[:, None], xs[None, :]], dtype=np.float32)
+
+cdef tuple _band_weights(int n_src, double scale, int n_dst):
+    """Banded area weights for one axis: ``(start, cnt, w)``.
+
+    Target cell ``t`` spans source ``[t / scale, (t + 1) / scale)``;
+    ``w[t, k]`` is the share of that span covered by source cell
+    ``start[t] + k``. Shares sum to 1 inside the source and fall to 0 past
+    it, which is the zero padding.
+    """
+    cdef int K = <int>ceil(1.0 / scale) + 1
+    start = np.zeros(n_dst, dtype=np.int32)
+    cnt = np.zeros(n_dst, dtype=np.int32)
+    w = np.zeros((n_dst, K), dtype=np.float32)
+    cdef cnp.int32_t[::1] st = start
+    cdef cnp.int32_t[::1] ct = cnt
+    cdef cnp.float32_t[:, ::1] wv = w
+    cdef int t, i, k
+    cdef double lo, hi, a, b
+    for t in range(n_dst):
+        lo = t / scale
+        hi = (t + 1) / scale
+        i = <int>floor(lo)
+        if i >= n_src:
+            continue  # pure padding
+        st[t] = i
+        k = 0
+        while k < K and i + k < n_src and i + k < hi:
+            a = lo if lo > i + k else i + k
+            b = hi if hi < i + k + 1 else i + k + 1
+            wv[t, k] = <float>((b - a) * scale)
+            k += 1
+        ct[t] = k
+    return start, cnt, w
+
+
+cdef void _area_resample(
+    const grid_t[:, :] src,
+    int y0,
+    int x0,
+    float mul,
+    const cnp.int32_t[::1] ys,
+    const cnp.int32_t[::1] yc,
+    const cnp.float32_t[:, ::1] yw,
+    const cnp.int32_t[::1] xs,
+    const cnp.int32_t[::1] xc,
+    const cnp.float32_t[:, ::1] xw,
+    cnp.float32_t[:, ::1] tmp,
+    cnp.float32_t[:, ::1] out,
+) noexcept nogil:
+    """Area-average the crop of ``src`` at ``(y0, x0)`` into ``out``.
+
+    Each source value is scaled by ``mul`` and clipped to ``[0, 1]`` first;
+    the result stays in ``[0, 1]`` (re-clipped against float rounding) and
+    is zero past the crop, so it needs no further masking. Averaging (not
+    nearest) keeps thin features such as one-cell walls as partial values.
+    Separable: columns into ``tmp``, then rows into ``out``.
+    """
+    cdef Py_ssize_t ph = tmp.shape[0]
+    cdef Py_ssize_t th = out.shape[0]
+    cdef Py_ssize_t tw = out.shape[1]
+    cdef Py_ssize_t r, t, k, c, i, n
+    cdef float acc, v, wk
+    for r in range(ph):
+        for t in range(tw):
+            acc = 0.0
+            i = x0 + xs[t]
+            n = xc[t]
+            for k in range(n):
+                v = src[y0 + r, i + k] * mul
+                if v > 1.0:
+                    v = 1.0
+                elif v < 0.0:
+                    v = 0.0
+                acc = acc + xw[t, k] * v
+            tmp[r, t] = acc
+    for t in range(th):
+        for c in range(tw):
+            out[t, c] = 0.0
+        i = ys[t]
+        n = yc[t]
+        for k in range(n):
+            wk = yw[t, k]
+            for c in range(tw):
+                out[t, c] += wk * tmp[i + k, c]
+        for c in range(tw):
+            if out[t, c] > 1.0:
+                out[t, c] = 1.0
+
+
+cdef inline float _lognorm_cell(float v, double denom) noexcept nogil:
+    """``log1p(v) / denom`` clipped to ``[0, 1]``; zero stays zero."""
+    if v <= 0.0:
+        return 0.0
+    v = <float>(log1p(v) / denom)
+    return 1.0 if v > 1.0 else v
+
+
+cdef void _lognorm_plane(cnp.float32_t[:, ::1] plane, double denom) noexcept nogil:
+    """Log-normalise every non-zero cell of ``plane`` in place."""
+    cdef Py_ssize_t y, x
+    for y in range(plane.shape[0]):
+        for x in range(plane.shape[1]):
+            if plane[y, x] != 0.0:
+                plane[y, x] = _lognorm_cell(plane[y, x], denom)
+
+
+cdef inline int _grid_index(float p, int n) noexcept nogil:
+    """Cell ``int(p * n)`` of a normalised coordinate, clamped to the grid."""
+    cdef int g = <int>(p * n)
+    if g < 0:
+        return 0
+    if g >= n:
+        return n - 1
+    return g
 
 
 cdef void _splat_disc(
-    cnp.float32_t[:, :] plane, double cx, double cy, double radius
+    cnp.float32_t[:, :] plane,
+    const cnp.float32_t[:, :] playable,
+    double cx,
+    double cy,
+    double radius,
 ) noexcept nogil:
-    """Stamp a filled binary disc centred on ``(cx, cy)`` (map units)."""
+    """Stamp a filled binary disc centred on ``(cx, cy)`` (grid cells),
+    skipping cells outside the playable area."""
+    # Keep the containing cell at small grid sizes: its centre is at most
+    # sqrt(0.5) cells from any point inside it.
+    if radius < 0.71:
+        radius = 0.71
     cdef int h = plane.shape[0]
     cdef int w = plane.shape[1]
     cdef int x0 = <int>(cx - radius)
@@ -382,14 +505,19 @@ cdef void _splat_disc(
         dy = (y + 0.5) - cy
         for x in range(x0, x1):
             dx = (x + 0.5) - cx
-            if dx * dx + dy * dy <= radius * radius:
+            if dx * dx + dy * dy <= radius * radius and playable[y, x] > 0.0:
                 plane[y, x] = 1.0
 
 
 cdef void _stamp_add_disc(
-    cnp.float32_t[:, :] plane, double cx, double cy, double radius
+    cnp.float32_t[:, :] plane,
+    const cnp.float32_t[:, :] playable,
+    double cx,
+    double cy,
+    double radius,
 ) noexcept nogil:
-    """Additively stamp a filled disc (overlaps accumulate)."""
+    """Additively stamp a filled disc (overlaps accumulate), skipping cells
+    outside the playable area."""
     cdef int h = plane.shape[0]
     cdef int w = plane.shape[1]
     cdef int x0 = <int>(cx - radius)
@@ -410,76 +538,81 @@ cdef void _stamp_add_disc(
         dy = (y + 0.5) - cy
         for x in range(x0, x1):
             dx = (x + 0.5) - cx
-            if dx * dx + dy * dy <= radius * radius:
+            if dx * dx + dy * dy <= radius * radius and playable[y, x] > 0.0:
                 plane[y, x] += 1.0
 
 
 cdef void _accumulate_unit_planes(
     cnp.float32_t[:, :, :] planes,
+    const cnp.float32_t[:, :] playable,
+    cnp.uint8_t[:, ::1] done,
     const cnp.float32_t[:, :] pos,
     const cnp.float32_t[:] mask,
-    const cnp.float32_t[:] hp,
-    const cnp.int64_t[:] alliance,
-    const cnp.float32_t[:] selected,
-    const cnp.float32_t[:] has_buff,
-    int p_self,
-    int p_ally,
-    int p_neutral,
-    int p_enemy,
-    int p_den_self,
-    int p_den_enemy,
-    int p_hp_self,
-    int p_hp_enemy,
-    int p_selected,
-    int p_buffs,
+    const cnp.float32_t[:, :] aux,
+    double count_denom,
+    double hp_denom,
 ) noexcept nogil:
-    """Single summing pass of entity mass onto minimap feature planes.
+    """Sum entity mass onto the unit channels, then log-normalise them.
+
+    ``planes`` are the ten unit channels in ``SPATIAL_CHANNEL_NAMES`` order
+    (rel_self, rel_ally, rel_neutral, rel_enemy, density_self,
+    density_enemy, hp_self, hp_enemy, selected, unit_buffs); ``aux`` rows
+    are ``[hp_raw, alliance, selected, has_buff]``; ``done`` is a zeroed
+    scratch grid.
 
     These planes are PySC2-style map inputs (counts, hp mass, presence) —
     not the learned scatter connection, which splats transformer embeddings
     model-side (see the private note ``notes/scatter_connection.md``).
-    Counts and hp are *summed* per cell; normalisation to ``[0, 1]`` happens
-    afterwards in vectorised numpy.
+    Counts and hp are *summed* per cell, then each touched cell is
+    log-normalised once, so the cost scales with the unit count rather
+    than the grid size. Cells outside the playable area stay zero.
     """
     cdef int n = pos.shape[0]
     cdef int h = planes.shape[1]
     cdef int w = planes.shape[2]
     cdef int i, gx, gy, a
-    cdef float px, py
+    cdef float hp
     for i in range(n):
         if mask[i] <= 0.5:
             continue
-        px = pos[i, 0]
-        py = pos[i, 1]
-        gx = <int>(px * w)
-        gy = <int>(py * h)
-        if gx < 0:
-            gx = 0
-        elif gx >= w:
-            gx = w - 1
-        if gy < 0:
-            gy = 0
-        elif gy >= h:
-            gy = h - 1
-        a = alliance[i]
+        gx = _grid_index(pos[i, 0], w)
+        gy = _grid_index(pos[i, 1], h)
+        if playable[gy, gx] <= 0.0:
+            continue
+        hp = aux[i, 0]
+        a = <int>aux[i, 1]
         if a == 0:
-            planes[p_self, gy, gx] = 1.0
-            planes[p_den_self, gy, gx] += 1.0
-            planes[p_hp_self, gy, gx] += hp[i]
+            planes[0, gy, gx] = 1.0  # rel_self
+            planes[4, gy, gx] += 1.0  # density_self
+            planes[6, gy, gx] += hp  # hp_self
         elif a == 1:
-            planes[p_ally, gy, gx] = 1.0
-            planes[p_den_self, gy, gx] += 1.0
-            planes[p_hp_self, gy, gx] += hp[i]
+            planes[1, gy, gx] = 1.0  # rel_ally
+            planes[4, gy, gx] += 1.0
+            planes[6, gy, gx] += hp
         elif a == 2:
-            planes[p_neutral, gy, gx] = 1.0
+            planes[2, gy, gx] = 1.0  # rel_neutral
         else:
-            planes[p_enemy, gy, gx] = 1.0
-            planes[p_den_enemy, gy, gx] += 1.0
-            planes[p_hp_enemy, gy, gx] += hp[i]
-        if selected[i] > 0.5:
-            planes[p_selected, gy, gx] += 1.0
-        if has_buff[i] > 0.5:
-            planes[p_buffs, gy, gx] += 1.0
+            planes[3, gy, gx] = 1.0  # rel_enemy
+            planes[5, gy, gx] += 1.0  # density_enemy
+            planes[7, gy, gx] += hp  # hp_enemy
+        if aux[i, 2] > 0.5:
+            planes[8, gy, gx] += 1.0  # selected
+        if aux[i, 3] > 0.5:
+            planes[9, gy, gx] += 1.0  # unit_buffs
+    for i in range(n):
+        if mask[i] <= 0.5:
+            continue
+        gx = _grid_index(pos[i, 0], w)
+        gy = _grid_index(pos[i, 1], h)
+        if playable[gy, gx] <= 0.0 or done[gy, gx]:
+            continue
+        done[gy, gx] = 1
+        planes[4, gy, gx] = _lognorm_cell(planes[4, gy, gx], count_denom)
+        planes[5, gy, gx] = _lognorm_cell(planes[5, gy, gx], count_denom)
+        planes[6, gy, gx] = _lognorm_cell(planes[6, gy, gx], hp_denom)
+        planes[7, gy, gx] = _lognorm_cell(planes[7, gy, gx], hp_denom)
+        planes[8, gy, gx] = _lognorm_cell(planes[8, gy, gx], count_denom)
+        planes[9, gy, gx] = _lognorm_cell(planes[9, gy, gx], count_denom)
 
 
 cdef inline int _alliance_idx(int alliance) noexcept nogil:
@@ -543,10 +676,13 @@ class Observation:
     - ``entity_features``: ``(1, MAX_ENTITIES, ENTITY_NUM_DIM)`` float32
     - ``entity_categorical``: ``(1, MAX_ENTITIES, ENTITY_CAT_DIM)`` int64
     - ``entity_mask``: ``(1, MAX_ENTITIES)`` float32
-    - ``entity_positions``: ``(1, MAX_ENTITIES, 2)`` float32, normalised.
-      Model-side scatter input: zero the embeddings with ``entity_mask``
-      *before* scattering (padding rows sit at cell ``(0, 0)``).
-    - ``spatial``: ``(1, NUM_SPATIAL_CHANNELS, 128, 128)`` float32
+    - ``entity_positions``: ``(1, MAX_ENTITIES, 2)`` float32, normalised to
+      the spatial grid: a unit sits in cell ``int(p * size)`` per axis, also
+      at any integer downsample of the grid. Model-side scatter input: zero
+      the embeddings with ``entity_mask`` *before* scattering (padding rows
+      sit at cell ``(0, 0)``).
+    - ``spatial``: ``(1, NUM_SPATIAL_CHANNELS, H, W)`` float32, 128x128 by
+      default
     - ``scalar``: ``(1, SCALAR_DIM)`` float32, see ``SCALAR_FEATURE_NAMES``
     - ``unit_tags``: game tag per entity row
     """
@@ -590,15 +726,6 @@ class Features:
             h_span = 1e-6
         self.height_np = (height_np - h_min) / h_span
 
-        self.pathing_np = np.asarray(
-            _ensure_hw_grid(
-                np.asarray(self.ai.game_info.pathing_grid.data_numpy,
-                           dtype=np.float32),
-                self.map_width, self.map_height, "pathing_grid",
-            ),
-            dtype=np.float32,
-        )
-        self.pathing_np = np.clip(self.pathing_np, 0.0, 1.0)
         self.placement_np = np.asarray(
             _ensure_hw_grid(
                 np.asarray(self.ai.game_info.placement_grid.data_numpy,
@@ -608,11 +735,15 @@ class Features:
             dtype=np.float32,
         )
         self.placement_np = np.clip(self.placement_np, 0.0, 1.0)
-        self.playable_mask_np = self._build_playable_mask()
+        # Playable rectangle in map cells. Entity x/y and the spatial stack
+        # are both expressed in this frame; x/y are divided by its longer
+        # side so both axes share one scale.
+        self._x0, self._y0, self._pw, self._ph = self._playable_rect()
+        self._extent = float(max(self._pw, self._ph))
         # Per-game caches: per-type statics (speed, structure flag),
-        # resized static planes per target size, and the fixed start.
+        # resampling frame per target size, and the fixed start.
         self._type_cache: dict[int, tuple[float, int]] = {}
-        self._static_cache: dict[tuple[int, int], np.ndarray] = {}
+        self._frame_cache = {}
         self._spawn: tuple[float, float] = self._spawn_xy()
 
     # ------------------------------------------------------------------
@@ -625,11 +756,20 @@ class Features:
         """Encode entities, spatial stack and scalar vector in one call."""
         if target_spatial_size is None:
             target_spatial_size = TARGET_SPATIAL_SIZE
+        cdef int th = target_spatial_size[0]
+        cdef int tw = target_spatial_size[1]
+        cdef double k
         ent, ent_cat, pos, mask, tags, aux = self._encode_entities(
             units=self.ai.all_units,
             max_units=MAX_ENTITIES,
             return_tags=True,
         )
+        # Entity x/y are size-independent; rescale them to this grid so a
+        # unit sits in cell int(p * size) on each axis. Square grids are
+        # exactly the identity, so skip the copy.
+        if th != tw:
+            k = self._extent * (<_Frame>self._frame(th, tw)).scale
+            pos = pos * np.array([k / tw, k / th], dtype=np.float32)
         spatial, n_effects = self._encode_spatial(
             entity_positions=pos,
             entity_mask=mask,
@@ -664,12 +804,10 @@ class Features:
         selected, has_buff]`` reused by the spatial scatter so per-unit
         python state is only extracted once.
         """
-        cdef double denom_x = self.map_width - 1.0
-        cdef double denom_y = self.map_height - 1.0
-        if denom_x < 1.0:
-            denom_x = 1.0
-        if denom_y < 1.0:
-            denom_y = 1.0
+        # x/y frame: playable-area origin, divided by its longer side.
+        cdef double x0 = self._x0
+        cdef double y0 = self._y0
+        cdef double extent = self._extent
 
         # One priming pass: tag map for order resolution plus per-type
         # statics. movement_speed chains two objects and is_structure scans
@@ -808,8 +946,8 @@ class Features:
                 elif target is not None:
                     # Point target; missing coords fall through as 0.0.
                     try:
-                        order_x = target.x / denom_x
-                        order_y = target.y / denom_y
+                        order_x = (target.x - x0) / extent
+                        order_y = (target.y - y0) / extent
                     except Exception:
                         pass
 
@@ -906,8 +1044,8 @@ class Features:
             assigned = proto.assigned_harvesters
 
             # Clipped: units at the map edge can otherwise exceed 1.0.
-            feats[i, EN_X] = _clip01_c(x / denom_x)
-            feats[i, EN_Y] = _clip01_c(y / denom_y)
+            feats[i, EN_X] = _clip01_c((x - x0) / extent)
+            feats[i, EN_Y] = _clip01_c((y - y0) / extent)
             # Optimistic proto reads: every field below always exists on a
             # Unit proto (protobuf returns defaults); fail fast otherwise.
             feats[i, EN_FACING_SIN] = _clip01_c(facing_sin)
@@ -980,10 +1118,11 @@ class Features:
     # Spatial
     # ------------------------------------------------------------------
 
-    def _build_playable_mask(self) -> np.ndarray:
+    def _playable_rect(self):
+        """Playable area as ``(x0, y0, width, height)`` in map cells, clipped
+        to the map; the full map when none is reported."""
         h = int(self.map_height)
         w = int(self.map_width)
-        mask = np.zeros((h, w), dtype=np.float32)
         area = self.ai.game_info.playable_area
         if (
             hasattr(area, "x")
@@ -1011,9 +1150,42 @@ class Features:
         x1 = max(0, min(w, x1))
         y0 = max(0, min(h, y0))
         y1 = max(0, min(h, y1))
-        if x1 > x0 and y1 > y0:
-            mask[y0:y1, x0:x1] = 1.0
-        return mask
+        if x1 <= x0 or y1 <= y0:
+            return 0, 0, w, h
+        return x0, y0, x1 - x0, y1 - y0
+
+    def _frame(self, int th, int tw):
+        """``_Frame`` for a ``(th, tw)`` grid, built once per size.
+
+        The playable area fits with one scale on both axes, top-left
+        aligned, and the short side is zero-padded. Height, placement and
+        playable never change mid-game, so they are resampled here once.
+        """
+        cdef _Frame fr = self._frame_cache.get((th, tw))
+        cdef int x0 = self._x0
+        cdef int y0 = self._y0
+        cdef int pw = self._pw
+        cdef int ph = self._ph
+        cdef int i, oy, ox
+        cdef const cnp.float32_t[:, :] src
+        if fr is not None:
+            return fr
+        fr = _Frame()
+        fr.scale = min(tw / <double>pw, th / <double>ph)
+        fr.ys, fr.yc, fr.yw = _band_weights(ph, fr.scale, th)
+        fr.xs, fr.xc, fr.xw = _band_weights(pw, fr.scale, tw)
+        fr.tmp = np.empty((ph, tw), dtype=np.float32)
+        fr.static3 = np.empty((3, th, tw), dtype=np.float32)
+        for i, (plane, oy, ox) in enumerate((
+            (self.height_np, y0, x0),
+            (self.placement_np, y0, x0),
+            (np.ones((ph, pw), dtype=np.float32), 0, 0),  # playable
+        )):
+            src = np.asarray(plane, dtype=np.float32)
+            _area_resample(src, oy, ox, 1.0, fr.ys, fr.yc, fr.yw,
+                           fr.xs, fr.xc, fr.xw, fr.tmp, fr.static3[i])
+        self._frame_cache[(th, tw)] = fr
+        return fr
 
     def _spawn_xy(self) -> tuple[float, float]:
         """Start location in map units (camera proxy — python-sc2 exposes
@@ -1043,76 +1215,58 @@ class Features:
     ) -> tuple:
         """Build the ``(C, H, W)`` map stack; see ``SPATIAL_CHANNEL_NAMES``.
 
-        Dense static planes are resized; sparse unit planes are scattered
-        directly at target resolution so no unit is lost to downsampling.
+        Grids are cropped to the playable area and area-averaged onto the
+        target size with one scale for both axes (see ``_frame``); unit and
+        disc planes are drawn straight onto the target grid in that frame.
+        ``entity_positions`` must already be normalised to this grid (as
+        ``build_observation`` does): a unit sits in cell ``int(p * size)``.
 
         Returns ``(stack, n_effects)`` where the count is the number of
         persistent-effect objects (storms, biles, nukes, ...) drawn onto
         the effect plane.
         """
-        cdef int h = int(self.map_height)
-        cdef int w = int(self.map_width)
         cdef int th = int(target_spatial_size[0])
         cdef int tw = int(target_spatial_size[1])
-        cdef double sx = tw / float(w) if w > 0 else 1.0
-        cdef double sy = th / float(h) if h > 0 else 1.0
+        cdef int ix0 = self._x0
+        cdef int iy0 = self._y0
+        cdef double x0 = ix0
+        cdef double y0 = iy0
+        cdef _Frame fr = self._frame(th, tw)
+        cdef double s = fr.scale
+        cdef double mw = self.map_width
+        cdef double mh = self.map_height
+        cdef const cnp.uint8_t[:, :] grid
+        # Every plane is written straight into this stack, final values
+        # only (channel numbers as in SPATIAL_CHANNEL_NAMES). Drawn planes
+        # skip cells outside the playable area (channel 3) as they go.
+        stack = np.zeros((NUM_SPATIAL_CHANNELS, th, tw), dtype=np.float32)
+        cdef cnp.float32_t[:, :, ::1] st = stack
+        cdef cnp.float32_t[:, ::1] playable = st[3]
 
-        # -- dense static planes: height/pathing/placement/playable never
-        # change mid-game, so resize once per target size and cache. Only
-        # visibility/creep are rebuilt every step.
-        cdef tuple static_key = (th, tw)
-        static4 = self._static_cache.get(static_key)
-        if static4 is None:
-            native4 = np.zeros((4, h, w), dtype=np.float32)
-            native4[0] = self.height_np
-            native4[1] = self.pathing_np
-            native4[2] = self.placement_np
-            native4[3] = self.playable_mask_np
-            if (h, w) != (th, tw):
-                native4 = _resize_nearest(native4, (th, tw))
-            static4 = np.ascontiguousarray(native4, dtype=np.float32)
-            self._static_cache[static_key] = static4
-        playable_t = np.ascontiguousarray(static4[3], dtype=np.float32)
+        # -- dense planes (0-5): height / placement / playable come from the
+        # per-size cache; pathable (python-sc2 refreshes it every step),
+        # visibility (0/1/2 enum -> x0.5) and creep are resampled from the
+        # raw uint8 grids without copies.
+        st[0, :, :] = fr.static3[0, :, :]
+        st[2, :, :] = fr.static3[1, :, :]
+        st[3, :, :] = fr.static3[2, :, :]
+        grid = _u8_grid(self.ai.game_info.pathing_grid, mw, mh, "pathing_grid")
+        _area_resample(grid, iy0, ix0, 1.0, fr.ys, fr.yc, fr.yw,
+                       fr.xs, fr.xc, fr.xw, fr.tmp, st[1])
         try:
-            vis = np.asarray(
-                _ensure_hw_grid(
-                    np.asarray(self.ai.state.visibility.data_numpy,
-                               dtype=np.float32),
-                    self.map_width, self.map_height, "visibility",
-                ),
-                dtype=np.float32,
-            )
-            vis = np.nan_to_num(vis, nan=0.0, posinf=0.0, neginf=0.0) / 2.0
-            # Visibility is a 0/1/2 enum in python-sc2; clip so a future
-            # 0-255 change degrades to saturated instead of >1.0 planes.
-            vis = np.clip(vis, 0.0, 1.0)
+            grid = _u8_grid(self.ai.state.visibility, mw, mh, "visibility")
+            _area_resample(grid, iy0, ix0, 0.5, fr.ys, fr.yc, fr.yw,
+                           fr.xs, fr.xc, fr.xw, fr.tmp, st[4])
         except Exception:
-            vis = np.zeros((h, w), dtype=np.float32)
+            pass  # plane stays zero
         try:
-            creep = np.asarray(
-                _ensure_hw_grid(
-                    np.asarray(self.ai.state.creep.data_numpy,
-                               dtype=np.float32),
-                    self.map_width, self.map_height, "creep",
-                ),
-                dtype=np.float32,
-            )
-            creep = np.clip(
-                np.nan_to_num(creep, nan=0.0, posinf=0.0, neginf=0.0),
-                0.0, 1.0,
-            )
+            grid = _u8_grid(self.ai.state.creep, mw, mh, "creep")
+            _area_resample(grid, iy0, ix0, 1.0, fr.ys, fr.yc, fr.yw,
+                           fr.xs, fr.xc, fr.xw, fr.tmp, st[5])
         except Exception:
-            creep = np.zeros((h, w), dtype=np.float32)
-        if (h, w) != (th, tw):
-            dyn = _resize_nearest(
-                np.stack([vis, creep]).astype(np.float32), (th, tw))
-        else:
-            dyn = np.stack([vis, creep]).astype(np.float32)
+            pass
 
-        # -- power: stamp discs at psionic-matrix sources (target res) ----------
-        cdef cnp.ndarray[cnp.float32_t, ndim=2] power = np.zeros(
-            (th, tw), dtype=np.float32
-        )
+        # -- power (6): discs at psionic-matrix sources --------------------------
         try:
             sources = list(
                 getattr(getattr(self.ai, "state", None),
@@ -1122,54 +1276,30 @@ class Features:
             sources = []
         for source in sources:
             pos = source.position
-            pos_x, pos_y = float(pos.x), float(pos.y)
-            _splat_disc(power, pos_x * sx, pos_y * sy,
-                        float(source.radius) * (sx + sy) * 0.5)
+            _splat_disc(st[6], playable, (pos.x - x0) * s, (pos.y - y0) * s,
+                        source.radius * s)
 
-        # -- summing scatter of entity mass, straight at target res -------------
-        cdef cnp.ndarray[cnp.float32_t, ndim=3] scatter = np.zeros(
-            (10, th, tw), dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=2] pos_c = np.ascontiguousarray(
-            entity_positions, dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=1] mask_c = np.ascontiguousarray(
-            entity_mask, dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=2] aux_c = np.ascontiguousarray(
-            entity_aux, dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=1] hp_c = np.ascontiguousarray(
-            aux_c[:, 0], dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.int64_t, ndim=1] al_c = np.ascontiguousarray(
-            aux_c[:, 1], dtype=np.int64
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=1] sel_c = np.ascontiguousarray(
-            aux_c[:, 2], dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=1] buf_c = np.ascontiguousarray(
-            aux_c[:, 3], dtype=np.float32
-        )
+        # -- units (7-16): summed entity mass, log-normalised per cell -----------
         _accumulate_unit_planes(
-            scatter, pos_c, mask_c, hp_c, al_c, sel_c, buf_c,
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+            st[7:17],
+            playable,
+            np.zeros((th, tw), dtype=np.uint8),
+            np.asarray(entity_positions, dtype=np.float32),
+            np.asarray(entity_mask, dtype=np.float32),
+            np.asarray(entity_aux, dtype=np.float32),
+            LOG_DENSITY,
+            LOG_CELL_HP,
         )
 
-        # -- spawn marker (target res; start location is fixed per game) --------
-        cdef cnp.ndarray[cnp.float32_t, ndim=2] spawn = np.zeros(
-            (th, tw), dtype=np.float32
-        )
+        # -- spawn (17): start location is fixed per game ------------------------
         spawn_x, spawn_y = self._spawn
-        _splat_disc(spawn, spawn_x * sx, spawn_y * sy,
-                    SCALE_SPAWN_RADIUS * (sx + sy) * 0.5)
+        _splat_disc(st[17], playable, (spawn_x - x0) * s, (spawn_y - y0) * s,
+                    SCALE_SPAWN_RADIUS * s)
 
-        # -- persistent effects (storms, biles, nukes, liberator zones) ---------
-        # Radius-aware additive discs at target res. No alliance split:
-        # nearly all such effects damage both sides, so this plane means
-        # danger, whoever cast it.
-        # Plain object: reassigned by the float64 log1p normalisation below.
-        eff_plane = np.zeros((th, tw), dtype=np.float32)
+        # -- effects (18): persistent effects (storms, biles, nukes, ...) --------
+        # Radius-aware additive discs. No alliance split: nearly all such
+        # effects damage both sides, so this plane means danger, whoever
+        # cast it.
         cdef int n_effects = 0
         cdef double eff_radius, r_t, px, py
         try:
@@ -1192,38 +1322,19 @@ class Features:
             if not eff_positions:
                 continue
             n_effects += 1
-            r_t = eff_radius * (sx + sy) * 0.5
+            r_t = eff_radius * s
             if r_t < 1.0:
                 r_t = 1.0  # guarantee at least the centre cell
             for p in eff_positions:
                 try:
-                    px = float(p.x) * sx
-                    py = float(p.y) * sy
+                    px = (float(p.x) - x0) * s
+                    py = (float(p.y) - y0) * s
                 except Exception:
                     continue
-                _stamp_add_disc(eff_plane, px, py, r_t)
-        eff_plane = np.log1p(eff_plane) / np.log1p(SCALE_DENSITY)
-
-        # -- normalise count / mass planes into [0, 1] --------------------------
-        scatter[4] = np.log1p(scatter[4]) / np.log1p(SCALE_DENSITY)
-        scatter[5] = np.log1p(scatter[5]) / np.log1p(SCALE_DENSITY)
-        scatter[6] = np.log1p(scatter[6]) / np.log1p(SCALE_CELL_HP)
-        scatter[7] = np.log1p(scatter[7]) / np.log1p(SCALE_CELL_HP)
-        scatter[8] = np.log1p(scatter[8]) / np.log1p(SCALE_DENSITY)
-        scatter[9] = np.log1p(scatter[9]) / np.log1p(SCALE_DENSITY)
-
-        stack = np.concatenate(
-            [np.asarray(static4, dtype=np.float32),
-             np.asarray(dyn, dtype=np.float32),
-             power[None, :, :],
-             np.asarray(scatter, dtype=np.float32),
-             spawn[None, :, :],
-             np.asarray(eff_plane, dtype=np.float32)[None, :, :]],
-            axis=0,
-        )
-        stack *= playable_t[None, :, :]
-        np.clip(stack, 0.0, 1.0, out=stack)
-        return (np.ascontiguousarray(stack, dtype=np.float32), n_effects)
+                _stamp_add_disc(st[18], playable, px, py, r_t)
+        if n_effects > 0:
+            _lognorm_plane(st[18], LOG_DENSITY)
+        return (stack, n_effects)
 
     # ------------------------------------------------------------------
     # Scalar / player state
@@ -1319,8 +1430,6 @@ class Features:
         alert_severity = min(alert_severity / 25.0, 1.0)
 
         spawn_x, spawn_y = self._spawn
-        denom_x = self.map_width - 1.0 if self.map_width > 1.0 else 1.0
-        denom_y = self.map_height - 1.0 if self.map_height > 1.0 else 1.0
 
         def _score(name):
             try:
@@ -1384,8 +1493,8 @@ class Features:
             arr[27 + b] = float(np.log1p(upgrade_buckets[b]) / np.log1p(16.0))
         arr[35] = float(np.log1p(n_alerts) / np.log1p(8.0))
         arr[36] = alert_severity
-        arr[37] = min(max(spawn_x / denom_x, 0.0), 1.0)
-        arr[38] = min(max(spawn_y / denom_y, 0.0), 1.0)
+        arr[37] = min(max((spawn_x - self._x0) / self._extent, 0.0), 1.0)
+        arr[38] = min(max((spawn_y - self._y0) / self._extent, 0.0), 1.0)
         arr[39] = _log_norm_c(total_value, SCALE_MINERALS)
         arr[40] = _log_norm_c(killed_units, SCALE_KILLED)
         arr[41] = _log_norm_c(killed_structures, SCALE_KILLED)

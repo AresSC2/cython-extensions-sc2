@@ -42,12 +42,6 @@ def _np_one_hot(targets: np.ndarray, nb_classes: int) -> np.ndarray:
 def _unit_pos_2d(u: Unit) -> tuple[float, float]:
     ...
 
-def _normalize_pos(
-    x: float, y: float, map_width: float, map_height: float
-) -> tuple[float, float]:
-    """Normalise map coordinates to ``[0, 1]``."""
-    ...
-
 def _pad_to_length(arr: np.ndarray, target_len: int) -> np.ndarray:
     """Pad ``arr`` along axis 0 with zeros up to ``target_len``."""
     ...
@@ -62,13 +56,10 @@ def _ensure_hw_grid(
     """Return ``grid`` as ``(H, W)`` with y as rows and x as columns."""
     ...
 
-def _resize_nearest(stack: np.ndarray, size: tuple[int, int]) -> np.ndarray:
-    """Nearest-neighbour resize of a ``(C, H, W)`` stack.
+class _Frame:
+    """Per-size resampling frame, built once by ``Features._frame``."""
 
-    Nearest (not bilinear) is deliberate: binary masks, presence planes and
-    density counts must not bleed fractional ghosts into neighbours.
-    """
-    ...
+    scale: float  # grid cells per world unit, same on both axes
 
 @dataclass(slots=True)
 class Observation:
@@ -91,9 +82,11 @@ class Observation:
         entity_categorical: ``(1, MAX_ENTITIES, ENTITY_CAT_DIM)`` int64,
             discrete per-unit state as embedding indices (``0`` = unknown).
         entity_mask: ``(1, MAX_ENTITIES)`` float32, ``1.0`` for real rows.
-        entity_positions: ``(1, MAX_ENTITIES, 2)`` float32, normalised x, y.
-        spatial: ``(1, NUM_SPATIAL_CHANNELS, 128, 128)`` float32, see
-            ``SPATIAL_CHANNEL_NAMES``.
+        entity_positions: ``(1, MAX_ENTITIES, 2)`` float32 x, y normalised to
+            the spatial grid: a unit sits in cell ``int(p * size)`` per axis.
+        spatial: ``(1, NUM_SPATIAL_CHANNELS, H, W)`` float32 (128x128 by
+            default), see ``SPATIAL_CHANNEL_NAMES``. Covers the playable area
+            with one scale for both axes; the short side is zero-padded.
         scalar: ``(1, SCALAR_DIM)`` float32, see ``SCALAR_FEATURE_NAMES``.
         unit_tags: Game tag per entity row, ``len <= MAX_ENTITIES``.
     """
@@ -132,9 +125,7 @@ class Features:
     map_width: float
     map_height: float
     height_np: np.ndarray
-    pathing_np: np.ndarray
     placement_np: np.ndarray
-    playable_mask_np: np.ndarray
     def __init__(self, ai: BotAI) -> None: ...
     def build_observation(
         self, target_spatial_size: tuple[int, int] | None = None
@@ -143,7 +134,7 @@ class Features:
 
         Args:
             ai: Bot object that will be running the game.
-            target_spatial_size: ``(H, W)`` of the spatial stack.
+            target_spatial_size: ``(H, W)`` of the spatial stack, any size.
                 Defaults to ``TARGET_SPATIAL_SIZE`` (128, 128).
 
         Returns:
@@ -161,7 +152,12 @@ class Features:
             selected, has_buff]`` reused by the spatial scatter.
         """
         ...
-    def _build_playable_mask(self) -> np.ndarray: ...
+    def _playable_rect(self) -> tuple[int, int, int, int]:
+        """Playable area as ``(x0, y0, width, height)`` in map cells."""
+        ...
+    def _frame(self, th: int, tw: int) -> _Frame:
+        """Resampling frame for a ``(th, tw)`` grid, built once per size."""
+        ...
     def _spawn_xy(self) -> tuple[float, float]:
         """Start location in map units (camera proxy)."""
         ...
