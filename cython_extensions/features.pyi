@@ -30,25 +30,6 @@ NUM_SPATIAL_CHANNELS: int
 SCALAR_FEATURE_NAMES: list[str]
 SCALAR_DIM: int
 
-def _safe_ratio(num: float, den: float) -> float:
-    """Clipped ``num / den`` in ``[0, 1]`` (``0.0`` when ``den <= 0``)."""
-    ...
-
-def _log_norm(value: float, scale: float) -> float:
-    """``log1p(value) / log1p(scale)`` clipped to ``[0, 1]``."""
-    ...
-
-def _np_one_hot(targets: np.ndarray, nb_classes: int) -> np.ndarray:
-    """One-hot encode integer ``targets`` into ``(*shape, nb_classes)``."""
-    ...
-
-def _unit_pos_2d(u: Unit) -> tuple[float, float]:
-    ...
-
-def _pad_to_length(arr: np.ndarray, target_len: int) -> np.ndarray:
-    """Pad ``arr`` along axis 0 with zeros up to ``target_len``."""
-    ...
-
 def _build_mask(n: int, max_n: int) -> np.ndarray:
     """``1.0`` for the first ``min(n, max_n)`` rows, else ``0.0``."""
     ...

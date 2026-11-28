@@ -201,6 +201,8 @@ class TestFeatures:
         obs = Features(bot).build_observation(target_spatial_size=(64, 64))
         assert obs.spatial.shape == (1, len(SPATIAL_CHANNEL_NAMES), 64, 64)
         assert np.isfinite(obs.spatial).all()
+        with pytest.raises(ValueError, match="positive"):
+            Features(bot).build_observation(target_spatial_size=(0, 64))
 
     def test_no_effects_by_default(self, bot: BotAI, event_loop):
         # Start-state pickles contain no persistent effects.
@@ -328,8 +330,8 @@ class TestFeatures:
         assert (ent[:, [2, 3, 4, 5, 6]] == 0.0).all()
 
     def test_effect_rows_slot_priority(self, bot: BotAI, event_loop):
-        """With rows short, own + allied units keep theirs, then effects,
-        then neutral and enemy units."""
+        """With rows short, own + allied units keep theirs, then cargo,
+        then effects, then enemy and neutral units."""
         feats = Features(bot)
         units = bot.all_units
         friendly = {u.tag for u in units if int(u._proto.alliance) in (1, 2)}
@@ -350,6 +352,25 @@ class TestFeatures:
         assert set(tags) == friendly  # neutrals dropped before effects
         assert (cats[n_f:, 0] == storm).all()
         assert aux.shape == (len(units), 6)
+
+        # One passenger: cargo outranks effects, so one storm row is left.
+        from s2clientprotocol import raw_pb2
+        from sc2.ids.unit_typeid import UnitTypeId
+
+        passengers = bot.townhalls[0]._proto.passengers
+        passengers.append(
+            raw_pb2.PassengerUnit(tag=987654321, unit_type=UnitTypeId.SCV.value)
+        )
+        try:
+            _e, cats, _p, mask, tags, _a = feats._encode_entities(
+                units, n_f + 2, True, effects=effects
+            )
+        finally:
+            del passengers[:]
+        assert int(mask.sum()) == n_f + 2
+        assert set(tags) == friendly | {987654321}
+        assert cats[n_f, 20] == 1  # EC_IN_CARGO, right after the units
+        assert (cats[:, 0] == storm).sum() == 1 and cats[n_f + 1, 0] == storm
 
         _e, cats, _p, mask, tags, _a = feats._encode_entities(
             units, n_f - 1, True, effects=effects

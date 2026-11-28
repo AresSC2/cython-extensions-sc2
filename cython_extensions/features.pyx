@@ -278,48 +278,6 @@ cdef inline double _log_norm_c(double value, double scale) noexcept nogil:
     return _clip01_c(log(1.0 + value) / denom)
 
 
-cpdef double _safe_ratio(double num, double den):
-    """Clipped ``num / den`` in ``[0, 1]`` (``0.0`` when ``den <= 0``)."""
-    return _safe_ratio_c(num, den)
-
-
-cpdef double _log_norm(double value, double scale):
-    """``log1p(value) / log1p(scale)`` clipped to ``[0, 1]``."""
-    return _log_norm_c(value, scale)
-
-
-cpdef cnp.ndarray _np_one_hot(cnp.ndarray targets, int nb_classes):
-    """One-hot encode integer ``targets`` into ``(*shape, nb_classes)``."""
-    targ = np.ascontiguousarray(targets, dtype=np.int64)
-    cdef cnp.int64_t[:] tflat = targ.ravel()
-    cdef Py_ssize_t n = tflat.shape[0]
-    cdef cnp.ndarray[cnp.float32_t, ndim=2] out = np.zeros(
-        (n, nb_classes), dtype=np.float32
-    )
-    cdef cnp.float32_t[:, :] out_view = out
-    cdef Py_ssize_t i
-    cdef cnp.int64_t idx
-    for i in range(n):
-        idx = tflat[i]
-        if 0 <= idx < nb_classes:
-            out_view[i, idx] = 1.0
-    return out.reshape(list(targ.shape) + [nb_classes])
-
-
-cpdef tuple _unit_pos_2d(u):
-    return (u._proto.pos.x, u._proto.pos.y)
-
-
-cpdef _pad_to_length(object arr, int target_len):
-    """Pad ``arr`` along axis 0 with zeros up to ``target_len``."""
-    cdef tuple shp = tuple(np.shape(arr))
-    cdef int n = shp[0] if shp else 0
-    if n >= target_len:
-        return arr[:target_len]
-    pad = np.zeros((target_len - n,) + shp[1:], dtype=np.asarray(arr).dtype)
-    return np.concatenate([arr, pad], axis=0)
-
-
 cpdef cnp.ndarray _build_mask(int n, int max_n):
     """``1.0`` for the first ``min(n, max_n)`` rows, else ``0.0``."""
     cdef int fill_n = n if n < max_n else max_n
@@ -1290,6 +1248,10 @@ class Features:
         cdef const cnp.float32_t[:, :] src
         if fr is not None:
             return fr
+        if th < 1 or tw < 1:
+            raise ValueError(
+                f"target_spatial_size must be positive, got {(th, tw)}"
+            )
         fr = _Frame()
         fr.scale = min(tw / <double>pw, th / <double>ph)
         fr.ys, fr.yc, fr.yw = _band_weights(ph, fr.scale, th)
