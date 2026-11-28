@@ -4,7 +4,6 @@ from typing import Iterable, List, Optional, Tuple
 import numpy as np
 from sc2.bot_ai import BotAI
 from sc2.game_state import EffectData
-from sc2.unit import Unit
 from sc2.units import Units
 
 ABILITY_IDS: list[int]
@@ -64,6 +63,13 @@ class Observation:
     Entity rows, as in AlphaStar's converter: units, then cargo rows
     (``add_cargo_to_units``), then one row per effect position
     (``add_effects_to_units``).
+
+    Units come from the raw observation (``state.observation_raw.units``),
+    not ``ai.all_units``, so the input is the same under plain ``BotAI``,
+    ares (which adds remembered enemies and drops spent creep tumors) and
+    replays. Blips and placeholders (planned buildings) are skipped. The
+    ``enemy_count``/``enemy_hp`` and ``army_count``/``army_hp`` scalars
+    count the same units.
 
     - A cargo row is a unit inside a transport, which the raw API lists
       only in the transport's passengers. It sits at the transport, with its
@@ -138,7 +144,6 @@ class Features:
         """Encode entities, spatial stack and scalar vector in one call.
 
         Args:
-            ai: Bot object that will be running the game.
             target_spatial_size: ``(H, W)`` of the spatial stack, any size.
                 Defaults to ``TARGET_SPATIAL_SIZE`` (128, 128).
 
@@ -146,14 +151,19 @@ class Features:
             Batched full-game observation.
         """
         ...
+    def _raw_units(self) -> list:
+        """This step's raw unit protos from ``state.observation_raw``,
+        without blips, placeholders or python-sc2 fake effects."""
+        ...
     def _encode_entities(
         self,
-        units: Units,
+        units: Units | Iterable,
         max_units: int,
         return_tags: bool = False,
         effects: Optional[Iterable[EffectData]] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[List[int]], np.ndarray]:
         """Encode the visible entity set: units, cargo, then effect rows.
+        ``units`` holds ``Unit`` objects or raw unit protos.
 
         Returns:
             ``(features, categorical, positions, mask, tags, aux)`` where
@@ -163,9 +173,10 @@ class Features:
             used by the spatial unit planes.
         """
         ...
-    def _type_statics(self, u: Unit) -> tuple[float, int, int, int]:
-        """``(speed, is_structure, type index, is_army)`` for ``u``'s
-        type, memoized per game. Army = non-worker type that costs supply."""
+    def _type_statics(self, proto) -> tuple[float, int, int, int]:
+        """``(speed, is_structure, type index, is_army)`` for a raw unit
+        proto's type, memoized per game. Army = non-worker type that costs
+        supply."""
         ...
     def _ability_index(self, ability_id: int) -> int:
         """``ABILITY_DICT`` index of an order ability after python-sc2's
@@ -194,8 +205,11 @@ class Features:
             onto the effect plane.
         """
         ...
-    def _encode_scalar(self, n_effects: float = ...) -> np.ndarray:
-        """Global full-game vector; see ``SCALAR_FEATURE_NAMES``."""
+    def _encode_scalar(
+        self, n_effects: float = ..., protos: Optional[list] = None
+    ) -> np.ndarray:
+        """Global full-game vector; see ``SCALAR_FEATURE_NAMES``. Army and
+        enemy counts come from ``protos`` (default ``_raw_units()``)."""
         ...
     def _encode_upgrades(self) -> np.ndarray:
         """``(NUM_UPGRADES,)`` multi-hot of researched upgrades."""

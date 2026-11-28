@@ -18,6 +18,8 @@ the audit is done, so the log always shows ``Result ... : Defeat`` and an
 ``failures=0`` means everything matched.
 """
 
+import asyncio
+import gc
 import math
 
 import numpy as np
@@ -182,6 +184,9 @@ class _AuditBot(BotAI):
     # ------------------------------------------------------------------
     def _audit(self) -> None:
         obs = Features(self).build_observation()
+        # The encoder reads observation_raw and skips placeholders, which
+        # python-sc2 keeps in all_units (it joins with show_placeholders).
+        units = [u for u in self.all_units if not u.is_placeholder]
         # x/y frame: playable-area corner, divided by its longer side.
         pa = self.game_info.playable_area
         x0, y0 = float(pa.x), float(pa.y)
@@ -193,7 +198,7 @@ class _AuditBot(BotAI):
         mask = np.asarray(obs.entity_mask[0])
         pos = np.asarray(obs.entity_positions[0])
         n = int(mask.sum())
-        n_units = len(self.all_units)
+        n_units = len(units)
         n_eff_rows = sum(len(e.positions) for e in self.state.effects)
         self.check(
             n == n_units + n_eff_rows,
@@ -203,11 +208,11 @@ class _AuditBot(BotAI):
             (cats[n_units:n, 0] >= NUM_UNIT_TYPES).all(), "effect rows typed as effects"
         )
         self.check(
-            set(obs.unit_tags) == {u.tag for u in self.all_units}, "tag set mismatch"
+            set(obs.unit_tags) == {u.tag for u in units}, "tag set mismatch"
         )
         by_tag = {tag: i for i, tag in enumerate(obs.unit_tags)}
 
-        for u in self.all_units:
+        for u in units:
             row = by_tag.get(u.tag)
             self.check(row is not None, f"missing row for tag {u.tag} ({u.name})")
             if row is None:
@@ -363,13 +368,13 @@ class _AuditBot(BotAI):
             p = pos[by_tag[u.tag]]
             return (min(int(p[0] * tw), tw - 1), min(int(p[1] * th), th - 1))
 
-        for u in self.all_units:
+        for u in units:
             gx, gy = cell(u)
             ally = int(u.alliance) - 1
             rel = ["rel_self", "rel_ally", "rel_neutral", "rel_enemy"][ally]
             if chans["playable"][gy, gx] > 0.5:
                 self.check(chans[rel][gy, gx] == 1.0, f"{u.name} presence on {rel}")
-        own = [u for u in self.all_units if int(u.alliance) in (1, 2)]
+        own = [u for u in units if int(u.alliance) in (1, 2)]
         if own:
             cell_mass: dict[tuple[int, int], float] = {}
             for u in own:
@@ -419,6 +424,11 @@ class _AuditBot(BotAI):
             f"scalar army_count ({len(army)} units)",
         )
         self.check(len(army) > 0, "scripted army exists")
+        self.check(
+            abs(scalar["enemy_count"] - min(len(self.all_enemy_units) / 200.0, 1.0))
+            < 1e-6,
+            "scalar enemy_count",
+        )
         researched = {
             UPGRADE_DICT.get(u.value, 0) for u in self.state.upgrades
         }
@@ -450,6 +460,11 @@ def _run_audit_game() -> _AuditBot:
         )
     except ProtocolError:
         pass  # raised by client.leave() after a successful audit
+    finally:
+        # Close leaked sockets now, under the test's ResourceWarning filter,
+        # and restore the loop run_game unsets: later tests need both.
+        gc.collect()
+        asyncio.set_event_loop(asyncio.new_event_loop())
     print(
         f"[live-audit] done: audited={bot.audited} "
         f"failures={len(bot.failures)} "
@@ -460,6 +475,8 @@ def _run_audit_game() -> _AuditBot:
 
 
 @requires_sc2
+# Unclosed sockets (run_game, pytest-asyncio loops) warn whenever gc runs.
+@pytest.mark.filterwarnings("ignore::ResourceWarning")
 def test_live_observation_matches_game_state():
     bot = _run_audit_game()
     assert bot.audited, "audit never ran (setup units missing or game ended early)"
