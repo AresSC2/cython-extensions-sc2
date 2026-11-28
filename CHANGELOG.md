@@ -1,6 +1,30 @@
 # CHANGELOG
 
 
+## v0.19.0 (2026-11-28)
+
+### Bug Fixes
+
+- Validate target spatial size in features
+  ([`fee220c`](https://github.com/AresSC2/cython-extensions-sc2/commit/fee220c1d05d1edc434f4af54fe6d9d99c28c6a6))
+
+### Continuous Integration
+
+- Drop Python 3.10 from test matrix
+  ([`bd3b4c7`](https://github.com/AresSC2/cython-extensions-sc2/commit/bd3b4c756e5a55923eb1fdd2f18ca47186dd26ec))
+
+### Features
+
+- Add cargo entity rows and upgrades multi-hot
+  ([`f815afa`](https://github.com/AresSC2/cython-extensions-sc2/commit/f815afa168e7ca83c2f041872ba56878b4455848))
+
+- Add effect entity rows and align spatial frame with playable area
+  ([`11aafef`](https://github.com/AresSC2/cython-extensions-sc2/commit/11aafefdbe42b693d2157b1547ced8ddb90f9b67))
+
+- Resample spatial features over playable area
+  ([`2164916`](https://github.com/AresSC2/cython-extensions-sc2/commit/2164916423acd747eab15eb6c5241465b0ead7f2))
+
+
 ## v0.18.0 (2026-09-13)
 
 ### Features
