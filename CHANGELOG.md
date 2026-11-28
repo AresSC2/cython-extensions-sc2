@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v0.20.0 (2026-11-28)
+
+### Features
+
+- Build features from raw observation units
+  ([`21cda61`](https://github.com/AresSC2/cython-extensions-sc2/commit/21cda61aef784220cf25e66661633c8857598cae))
+
+
 ## v0.19.0 (2026-11-28)
 
 ### Bug Fixes
