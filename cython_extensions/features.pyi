@@ -76,17 +76,25 @@ class Observation:
         obs = Features(self).build_observation()
         print(obs.entity_features.shape)  # (1, 512, 25)
         print(obs.spatial.shape)  # (1, 19, 128, 128)
-        print(obs.scalar.shape)  # (1, 50)
+        print(obs.scalar.shape)  # (1, 44)
+        print(obs.upgrades.shape)  # (1, NUM_UPGRADES)
     ```
 
-    Units come first, then one row per effect position (AlphaStar's
-    ``add_effects_to_units``). An effect row sets only x, y, radius, z,
-    type, alliance and owner. Its type is ``NUM_UNIT_TYPES + EffectId``
-    value, so embed the type column with ``NUM_ENTITY_TYPES`` rows.
-    python-sc2's fake effects (KD8 charge, parasitic bomb, force field) are
-    units in the raw API and keep their unit type. When rows run out, own
-    and allied units keep theirs first, then effects, then neutral and
-    enemy units.
+    Entity rows, as in AlphaStar's converter: units, then cargo rows
+    (``add_cargo_to_units``), then one row per effect position
+    (``add_effects_to_units``).
+
+    - A cargo row is a unit inside a transport, which the raw API lists
+      only in the transport's passengers. It sits at the transport, with its
+      own type, hp, shield and energy, and ``EC_IN_CARGO = 1``.
+    - An effect row sets only x, y, radius, z, type, alliance and owner.
+      Its type is ``NUM_UNIT_TYPES + EffectId`` value, so embed the type
+      column with ``NUM_ENTITY_TYPES`` rows. python-sc2's fake effects (KD8
+      charge, parasitic bomb, force field) are units in the raw API and
+      keep their unit type.
+    - ``EC_ALLIANCE`` is 1 self, 2 ally, 3 neutral, 4 enemy (0 = padding).
+    - When rows run out, own and allied units keep theirs first, then
+      cargo, then effects, then enemy units, then neutral ones.
 
     Attributes:
         entity_features: ``(1, MAX_ENTITIES, ENTITY_NUM_DIM)`` float32,
@@ -100,8 +108,10 @@ class Observation:
             default), see ``SPATIAL_CHANNEL_NAMES``. Covers the playable area
             with one scale for both axes; the short side is zero-padded.
         scalar: ``(1, SCALAR_DIM)`` float32, see ``SCALAR_FEATURE_NAMES``.
-        unit_tags: Game tag per unit row. Effect rows follow, from
-            ``len(unit_tags)`` up to the mask count.
+        upgrades: ``(1, NUM_UPGRADES)`` float32 multi-hot of researched
+            upgrades, indexed by ``UPGRADE_DICT``.
+        unit_tags: Game tag per unit and cargo row. Effect rows follow,
+            from ``len(unit_tags)`` up to the mask count.
     """
 
     entity_features: np.ndarray
@@ -110,6 +120,7 @@ class Observation:
     entity_positions: np.ndarray
     spatial: np.ndarray
     scalar: np.ndarray
+    upgrades: np.ndarray
     unit_tags: List[int]
 
 class Features:
@@ -161,15 +172,23 @@ class Features:
         return_tags: bool = False,
         effects: Optional[Iterable[EffectData]] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[List[int]], np.ndarray]:
-        """Encode the visible entity set: units, then effect rows.
+        """Encode the visible entity set: units, cargo, then effect rows.
 
         Returns:
             ``(features, categorical, positions, mask, tags, aux)`` where
-            ``tags`` covers the unit rows only and
+            ``tags`` covers the unit and cargo rows and
             ``aux`` is a ``(len(units), 6)`` float32 helper of ``[hp_raw,
             alliance, selected, has_buff, x, y]`` for every unit (not capped),
             used by the spatial unit planes.
         """
+        ...
+    def _type_statics(self, u: Unit) -> tuple[float, int, int, int]:
+        """``(speed, is_structure, type index, is_army)`` for ``u``'s
+        type, memoized per game. Army = non-worker type that costs supply."""
+        ...
+    def _ability_index(self, ability_id: int) -> int:
+        """``ABILITY_DICT`` index of an order ability after python-sc2's
+        generic remap, memoized per game."""
         ...
     def _playable_rect(self) -> tuple[int, int, int, int]:
         """Playable area as ``(x0, y0, width, height)`` in map cells."""
@@ -196,4 +215,7 @@ class Features:
         ...
     def _encode_scalar(self, n_effects: float = ...) -> np.ndarray:
         """Global full-game vector; see ``SCALAR_FEATURE_NAMES``."""
+        ...
+    def _encode_upgrades(self) -> np.ndarray:
+        """``(NUM_UPGRADES,)`` multi-hot of researched upgrades."""
         ...

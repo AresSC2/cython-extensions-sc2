@@ -42,6 +42,7 @@ from cython_extensions.features import (
     SCALAR_FEATURE_NAMES,
     SPATIAL_CHANNEL_NAMES,
     UNIT_TYPE_DICT,
+    UPGRADE_DICT,
     Features,
 )
 
@@ -274,7 +275,7 @@ class _AuditBot(BotAI):
             self.check(
                 c[0] == UNIT_TYPE_DICT.get(int(p.unit_type), 0), f"{u.name} type"
             )
-            self.check(c[1] == int(u.alliance) - 1, f"{u.name} alliance")
+            self.check(c[1] == int(u.alliance), f"{u.name} alliance")
             for col, attr in ((2, "display_type"), (3, "cloak")):
                 self.check(c[col] == int(getattr(p, attr)), f"{u.name} {attr}")
             for col, attr in (
@@ -405,6 +406,25 @@ class _AuditBot(BotAI):
             )
             < 1e-6,
             "scalar effect_count",
+        )
+        # Army: own non-worker units whose type costs supply.
+        army = [
+            u
+            for u in self.units
+            if u.type_id not in {UnitTypeId.SCV, UnitTypeId.PROBE, UnitTypeId.DRONE}
+            and self.game_data.units[u._proto.unit_type]._proto.food_required > 0
+        ]
+        self.check(
+            abs(scalar["army_count"] - min(len(army) / 200.0, 1.0)) < 1e-6,
+            f"scalar army_count ({len(army)} units)",
+        )
+        self.check(len(army) > 0, "scripted army exists")
+        researched = {
+            UPGRADE_DICT.get(u.value, 0) for u in self.state.upgrades
+        }
+        self.check(
+            set(np.flatnonzero(obs.upgrades[0]).tolist()) == researched,
+            f"upgrades multi-hot ({len(researched)} researched)",
         )
         self.check(ent.shape == (MAX_ENTITIES, ENTITY_NUM_DIM), "entity width")
         self.check(cats.shape == (MAX_ENTITIES, ENTITY_CAT_DIM), "categorical width")

@@ -39,7 +39,7 @@ _ALLIANCE_NAMES = ("self", "ally", "neutral", "enemy")
 
 # Entity layout mirrors cython_extensions/features.pyx (EN_X/Y/HP, EC_*).
 # Literals are used because the layout constants are C-level (cdef) there.
-_EN_X, _EN_Y, _EN_HP = 0, 1, 3
+_EN_X, _EN_Y, _EN_HP = 0, 1, 4
 _EC_TYPE, _EC_ALLIANCE = 0, 1
 
 
@@ -215,8 +215,8 @@ def plot_entities(
             )
             ax.set_xlim(0, 1)
             ax.set_ylim(0, 1)
-    for alliance in range(4):
-        sel = valid & (cats[:, _EC_ALLIANCE] == alliance)
+    for k in range(4):  # EC_ALLIANCE 1..4 = self, ally, neutral, enemy
+        sel = valid & (cats[:, _EC_ALLIANCE] == k + 1)
         if not sel.any():
             continue
         sizes = 12.0 + 90.0 * feats[sel, _EN_HP]
@@ -224,8 +224,8 @@ def plot_entities(
             pos[sel, 0],
             pos[sel, 1],
             s=sizes,
-            c=[_ALLIANCE_COLORS[alliance]],
-            label=f"{_ALLIANCE_NAMES[alliance]} ({int(sel.sum())})",
+            c=[_ALLIANCE_COLORS[k]],
+            label=f"{_ALLIANCE_NAMES[k]} ({int(sel.sum())})",
             alpha=0.75,
             edgecolors="k",
             linewidths=0.4,
