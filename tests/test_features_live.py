@@ -37,10 +37,12 @@ from cython_extensions.features import (
     ENTITY_CAT_DIM,
     ENTITY_NUM_DIM,
     MAX_ENTITIES,
+    NUM_UNIT_TYPES,
     SCALAR_DIM,
     SCALAR_FEATURE_NAMES,
     SPATIAL_CHANNEL_NAMES,
     UNIT_TYPE_DICT,
+    UPGRADE_DICT,
     Features,
 )
 
@@ -180,18 +182,25 @@ class _AuditBot(BotAI):
     # ------------------------------------------------------------------
     def _audit(self) -> None:
         obs = Features(self).build_observation()
-        w = float(self.game_info.map_size[0])
-        h = float(self.game_info.map_size[1])
-        dx = w - 1.0 if w > 1.0 else 1.0
-        dy = h - 1.0 if h > 1.0 else 1.0
+        # x/y frame: playable-area corner, divided by its longer side.
+        pa = self.game_info.playable_area
+        x0, y0 = float(pa.x), float(pa.y)
+        ext = float(max(pa.width, pa.height))
+        tw = th = 128
 
         ent = np.asarray(obs.entity_features[0])
         cats = np.asarray(obs.entity_categorical[0])
         mask = np.asarray(obs.entity_mask[0])
         pos = np.asarray(obs.entity_positions[0])
         n = int(mask.sum())
+        n_units = len(self.all_units)
+        n_eff_rows = sum(len(e.positions) for e in self.state.effects)
         self.check(
-            n == len(self.all_units), f"mask count {n} != units {len(self.all_units)}"
+            n == n_units + n_eff_rows,
+            f"mask count {n} != units {n_units} + effect rows {n_eff_rows}",
+        )
+        self.check(
+            (cats[n_units:n, 0] >= NUM_UNIT_TYPES).all(), "effect rows typed as effects"
         )
         self.check(
             set(obs.unit_tags) == {u.tag for u in self.all_units}, "tag set mismatch"
@@ -206,8 +215,8 @@ class _AuditBot(BotAI):
             p = u._proto
             f = ent[row]
             c = cats[row]
-            self.check(abs(f[0] - p.pos.x / dx) < 1e-4, f"{u.name} x")
-            self.check(abs(f[1] - p.pos.y / dy) < 1e-4, f"{u.name} y")
+            self.check(abs(f[0] - _clip01((p.pos.x - x0) / ext)) < 1e-4, f"{u.name} x")
+            self.check(abs(f[1] - _clip01((p.pos.y - y0) / ext)) < 1e-4, f"{u.name} y")
             facing = float(p.facing) % (2 * math.pi)
             self.check(
                 abs(f[2] - _clip01(math.sin(facing) * 0.5 + 0.5)) < 1e-4,
@@ -266,7 +275,7 @@ class _AuditBot(BotAI):
             self.check(
                 c[0] == UNIT_TYPE_DICT.get(int(p.unit_type), 0), f"{u.name} type"
             )
-            self.check(c[1] == int(u.alliance) - 1, f"{u.name} alliance")
+            self.check(c[1] == int(u.alliance), f"{u.name} alliance")
             for col, attr in ((2, "display_type"), (3, "cloak")):
                 self.check(c[col] == int(getattr(p, attr)), f"{u.name} {attr}")
             for col, attr in (
@@ -336,20 +345,26 @@ class _AuditBot(BotAI):
             mrow = by_tag[self._mover_tag]
             self.check(int(cats[mrow, 4]) != 0, "move order ability recorded")
             self.check(
-                abs(float(ent[mrow, 18]) - self._move_target.x / dx) < 2e-2,
+                abs(float(ent[mrow, 18]) - (self._move_target.x - x0) / ext) < 2e-2,
                 "move order target x",
             )
             self.check(
-                abs(float(ent[mrow, 19]) - self._move_target.y / dy) < 2e-2,
+                abs(float(ent[mrow, 19]) - (self._move_target.y - y0) / ext) < 2e-2,
                 "move order target y",
             )
 
         # Spatial: independently regroup live units per target cell.
+        # Cells from the independently checked x/y above (int(p * size));
+        # recomputing from world coords can differ by float rounding exactly
+        # on a cell edge.
         chans = dict(zip(SPATIAL_CHANNEL_NAMES, np.asarray(obs.spatial[0])))
-        tw = th = 128
+
+        def cell(u):
+            p = pos[by_tag[u.tag]]
+            return (min(int(p[0] * tw), tw - 1), min(int(p[1] * th), th - 1))
+
         for u in self.all_units:
-            gx = min(max(int(u.position.x / dx * tw), 0), tw - 1)
-            gy = min(max(int(u.position.y / dy * th), 0), th - 1)
+            gx, gy = cell(u)
             ally = int(u.alliance) - 1
             rel = ["rel_self", "rel_ally", "rel_neutral", "rel_enemy"][ally]
             if chans["playable"][gy, gx] > 0.5:
@@ -358,10 +373,7 @@ class _AuditBot(BotAI):
         if own:
             cell_mass: dict[tuple[int, int], float] = {}
             for u in own:
-                key = (
-                    min(max(int(u.position.x / dx * tw), 0), tw - 1),
-                    min(max(int(u.position.y / dy * th), 0), th - 1),
-                )
+                key = cell(u)
                 cell_mass[key] = cell_mass.get(key, 0.0) + u.health + u.shield
             (kx, ky), mass = max(cell_mass.items(), key=lambda kv: kv[1])
             if chans["playable"][ky, kx] > 0.5 and mass > 0:
@@ -394,6 +406,25 @@ class _AuditBot(BotAI):
             )
             < 1e-6,
             "scalar effect_count",
+        )
+        # Army: own non-worker units whose type costs supply.
+        army = [
+            u
+            for u in self.units
+            if u.type_id not in {UnitTypeId.SCV, UnitTypeId.PROBE, UnitTypeId.DRONE}
+            and self.game_data.units[u._proto.unit_type]._proto.food_required > 0
+        ]
+        self.check(
+            abs(scalar["army_count"] - min(len(army) / 200.0, 1.0)) < 1e-6,
+            f"scalar army_count ({len(army)} units)",
+        )
+        self.check(len(army) > 0, "scripted army exists")
+        researched = {
+            UPGRADE_DICT.get(u.value, 0) for u in self.state.upgrades
+        }
+        self.check(
+            set(np.flatnonzero(obs.upgrades[0]).tolist()) == researched,
+            f"upgrades multi-hot ({len(researched)} researched)",
         )
         self.check(ent.shape == (MAX_ENTITIES, ENTITY_NUM_DIM), "entity width")
         self.check(cats.shape == (MAX_ENTITIES, ENTITY_CAT_DIM), "categorical width")

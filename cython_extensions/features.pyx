@@ -4,20 +4,27 @@
 Three modalities, collected from a ``python-sc2`` ``BotAI`` instance:
 
 * **entities** — one flat set of up to ``MAX_ENTITIES`` visible units
-  (self, ally, neutral, enemy). Continuous state lives in
+  (self, ally, neutral, enemy), then units loaded in transports, then one
+  row per effect position (storms, scans, force fields, ...;
+  ``EC_TYPE >= NUM_UNIT_TYPES`` except python-sc2's fake effects, which
+  keep their raw unit type as in AlphaStar). Continuous state lives in
   ``entity_features`` (ratios / log-scales in ``[0, 1]``); discrete state
   lives in ``entity_categorical`` as integer indices (``0`` = none/unknown)
   meant to be embedded downstream. This mirrors the AlphaStar raw
   interface and DI-Star ``entity_list``: no one-hot expansion here.
-* **spatial** — ``(C, 128, 128)`` map stack: static terrain planes plus
-  unit-density / hp-mass *minimap feature layers* (PySC2-style inputs, same
-  role as AlphaStar's seven minimap planes). The learned scatter connection
+* **spatial** — ``(C, H, W)`` map stack (default 128x128, any size): terrain
+  planes plus unit-density / hp-mass *minimap feature layers* (PySC2-style
+  inputs, same role as AlphaStar's seven minimap planes). Only the playable
+  area is mapped, with one scale for both axes (top-left aligned, short side
+  zero-padded), and grids are area-averaged so a cell holds e.g. the share
+  of it that is pathable. The learned scatter connection
   itself (transformer embeddings → map cells) lives in the model, not here:
   ``entity_positions`` + ``entity_mask`` are its inputs (see the private
   note ``notes/scatter_connection.md`` for the reference op).
 * **scalar** — ``(D,)`` global player vector: game time, log-scaled
-  economy, supply, races, hashed upgrades, alerts, spawn, score stats
-  (split killed units/structures, lost, spent).
+  economy, supply, army, races, upgrade count, alert flags, spawn, score
+  stats (split killed units/structures, lost, spent). Researched upgrades
+  are a separate ``NUM_UPGRADES`` multi-hot.
 
 Facing is encoded as a sin/cos pair (no 1.0 -> 0.0 wrap discontinuity).
 Mined resources use an initial-contents table (1800 minerals / 2250
@@ -25,19 +32,25 @@ vespene, small-field variants excepted) mirroring AlphaStar's
 ``INITIAL_RESOURCE_CONTENTS``.
 
 All spatial planes are ``float32`` in ``[0, 1]`` and already masked to the
-playable area. ``entity_mask`` marks real rows (``1.0``) vs padding.
-``unit_tags[i]`` is the game tag of entity row ``i``.
+playable area. Entity x/y are measured from the playable area's corner and
+divided by its longer side; ``entity_positions`` are the same rescaled to the
+spatial grid (cell ``int(p * size)``), identical for square sizes.
+``entity_mask`` marks real rows (``1.0``) vs padding.
+``unit_tags[i]`` is the game tag of unit / cargo row ``i``.
 """
 from dataclasses import dataclass
+from operator import itemgetter
 from typing import List, Optional, Tuple
 
 import numpy as np
 
 cimport numpy as cnp
 
-from libc.math cimport cos, log, sin
+from libc.math cimport ceil, cos, floor, log, log1p, sin
+from sc2.constants import FakeEffectID
 from sc2.ids.ability_id import AbilityId
 from sc2.ids.buff_id import BuffId
+from sc2.ids.effect_id import EffectId
 from sc2.ids.unit_typeid import UnitTypeId
 from sc2.ids.upgrade_id import UpgradeId
 from sc2.units import Units
@@ -61,6 +74,17 @@ NUM_ABILITIES = len(ABILITY_IDS) + 1
 NUM_BUFFS = len(BUFF_IDS) + 1
 NUM_UNIT_TYPES = len(UNIT_TYPE_IDS) + 1
 NUM_UPGRADES = len(UPGRADE_IDS) + 1
+# Effects are entity rows too (AlphaStar's add_effects_to_units): their
+# EC_TYPE is NUM_UNIT_TYPES + EffectId value (NUM_UNIT_TYPES itself = an
+# effect id this table does not know), so the type embedding needs
+# NUM_ENTITY_TYPES rows. python-sc2's fake effects (KD8 charge, parasitic
+# bomb, force field) are units in the raw API and keep their unit type.
+NUM_EFFECT_TYPES = len(EffectId)
+NUM_ENTITY_TYPES = NUM_UNIT_TYPES + NUM_EFFECT_TYPES
+_FAKE_EFFECT_TYPE = {
+    name: UNIT_TYPE_DICT.get(unit_type, 0)
+    for unit_type, name in FakeEffectID.items()
+}
 
 # -----------------------------------------------------------------------------
 # Layout constants.
@@ -85,20 +109,20 @@ cdef int EN_SPEED = 12
 cdef int EN_MINERALS = 13
 cdef int EN_VESPENE = 14
 cdef int EN_HARVESTERS = 15
-cdef int EN_BUFF_DUR0 = 16
-cdef int EN_BUFF_DUR1 = 17
+cdef int EN_BUFF_DUR0 = 16  # first buff's remaining loops / 60
+cdef int EN_BUFF_FRAC = 17  # remain / max of the first buff's duration
 cdef int EN_ORDER_X = 18
 cdef int EN_ORDER_Y = 19
 cdef int EN_ENGAGED = 20
 cdef int EN_ORDER_PROGRESS = 21  # first order progress in [0, 1]
 cdef int EN_MINED = 22  # log-norm mined resources (initial - current)
 cdef int EN_DETECT = 23  # log-norm detect_range / 16
-cdef int EN_POS_Z = 24  # clip(pos.z / 16)
+cdef int EN_POS_Z = 24  # clip((pos.z + 16) / 32): same scale as "height"
 ENTITY_NUM_DIM = 25
 
 # Entity categorical columns (integer indices, 0 = none/unknown).
 cdef int EC_TYPE = 0
-cdef int EC_ALLIANCE = 1
+cdef int EC_ALLIANCE = 1  # 1 self, 2 ally, 3 neutral, 4 enemy (0 = padding)
 cdef int EC_DISPLAY = 2
 cdef int EC_CLOAK = 3
 cdef int EC_ORDER_ABILITY = 4
@@ -117,19 +141,19 @@ cdef int EC_SHIELD_UP = 16
 cdef int EC_ORDER_LENGTH = 17  # capped queued order count, 0-8
 cdef int EC_ON_SCREEN = 18  # AlphaStar SELECTABLE mask input
 cdef int EC_BLIP = 19  # sensor-tower snapshot (fog blip)
-cdef int EC_IN_CARGO = 20  # transported (member of a passenger tag set)
+cdef int EC_IN_CARGO = 20  # 1 on cargo rows (units inside a transport)
 cdef int EC_ADDON = 21  # addon unit-type idx, 0 = none, 1 = present-unknown
 cdef int EC_ENGAGED_TYPE = 22  # engaged-target unit-type idx, 0 = none/unknown
 cdef int EC_OWNER = 23  # proto.owner capped to 0-15 (e.g. neutral ~= 15)
 ENTITY_CAT_DIM = 24
 
 SPATIAL_CHANNEL_NAMES = [
-    "height",          # 0: min-max normalised terrain height
-    "pathable",        # 1: pathing grid as exposed by python-sc2
-    "placement",       # 2: placement grid as exposed by python-sc2
-    "playable",        # 3: playable-area mask
-    "visibility",      # 4: 0=hidden, 0.5=fogged, 1=visible
-    "creep",           # 5: zerg creep presence
+    "height",          # 0: terrain height byte / 255 (world z = 32 * v - 16)
+    "pathable",        # 1: pathable share of cell (refreshed every step)
+    "placement",       # 2: buildable share of cell (start-of-game grid)
+    "playable",        # 3: share of cell inside the playable area
+    "visibility",      # 4: mean of 0=hidden, 0.5=fogged, 1=visible
+    "creep",           # 5: creep share of cell
     "power",           # 6: protoss psionic-matrix coverage (from sources)
     "rel_self",        # 7: binary presence, own units
     "rel_ally",        # 8: binary presence, allied units
@@ -141,67 +165,66 @@ SPATIAL_CHANNEL_NAMES = [
     "hp_enemy",        # 14: log hp+shield mass of enemy units
     "selected",        # 15: selected-units density
     "unit_buffs",      # 16: density of units carrying buffs
-    "spawn",           # 17: start-location marker (camera proxy)
-    "effects",         # 18: log density of persistent-effect circles
-                       #     (storms, biles, nukes, liberator zones).
-                       #     Nearly all such effects damage both sides,
-                       #     so no alliance split: this plane means danger.
+    "spawn",           # 17: own start-location marker (fixed per game)
+    "effects",         # 18: log density of effect zones that can hit own
+                       #     units: storms, nukes, biles, blinding clouds
+                       #     from anyone; enemy liberator zones, lurker
+                       #     spines, KD8 charges, parasitic bombs.
 ]
 NUM_SPATIAL_CHANNELS = len(SPATIAL_CHANNEL_NAMES)
 
 SCALAR_FEATURE_NAMES = [
     "game_loop",            # 0: state.game_loop / 45000 (~33 min)
-    "game_time",            # 1: ai.time / 1800
-    "minerals",             # 2: log1p / log1p(20000)
-    "vespene",              # 3: log1p / log1p(20000)
-    "supply_used",          # 4: / 200
-    "supply_cap",           # 5: / 200
-    "supply_left",          # 6: / 200
-    "supply_army",          # 7: / 200
-    "supply_workers",       # 8: / 200
-    "larva",                # 9: / 20 (0 for non-Zerg)
-    "workers",              # 10: / 100
-    "townhalls",            # 11: / 10
-    "gas_buildings",        # 12: / 20
-    "idle_workers",         # 13: / 50
-    "army_count",           # 14: / 200
-    "enemy_count",          # 15: / 200
-    "army_hp",              # 16: log hp+shield mass / log1p(20000)
-    "enemy_hp",             # 17: log hp+shield mass / log1p(20000)
-    "race_self_terran",     # 18: one-hot
-    "race_self_zerg",       # 19: one-hot
-    "race_self_protoss",    # 20: one-hot
-    "race_self_random",     # 21: one-hot (random / other)
-    "race_enemy_terran",    # 22: one-hot
-    "race_enemy_zerg",      # 23: one-hot
-    "race_enemy_protoss",   # 24: one-hot
-    "race_enemy_random",    # 25: one-hot (random / other)
-    "upgrades_count",       # 26: log1p(n) / log1p(64)
-    "upgrade_hash_0",       # 27-34: hashed multi-hot, 8 buckets
-    "upgrade_hash_1",
-    "upgrade_hash_2",
-    "upgrade_hash_3",
-    "upgrade_hash_4",
-    "upgrade_hash_5",
-    "upgrade_hash_6",
-    "upgrade_hash_7",
-    "alerts_count",         # 35: log1p(n) / log1p(8)
-    "alert_severity",       # 36: max alert id / 25, clipped
-    "spawn_x",              # 37: start-location x (camera proxy)
-    "spawn_y",              # 38: start-location y (camera proxy)
-    "score_total",          # 39: log total value / log1p(20000)
-    "killed_units",         # 40: log killed unit value / log1p(10000)
-    "killed_structures",    # 41: log killed structure value / log1p(10000)
-    "collected_minerals",   # 42: log / log1p(50000)
-    "collected_vespene",    # 43: log / log1p(50000)
-    "collection_rate_min",  # 44: log / log1p(5000)
-    "collection_rate_ves",  # 45: log / log1p(5000)
-    "apm",                  # 46: log current apm / log1p(1000)
-    "effect_count",         # 47: log1p(n persistent effects) / log1p(8)
-    "lost_value",           # 48: log lost minerals+vespene / log1p(50000)
-    "spent_value",          # 49: log spent minerals+vespene / log1p(50000)
+    "minerals",             # 1: log1p / log1p(20000)
+    "vespene",              # 2: log1p / log1p(20000)
+    "supply_used",          # 3: / 200
+    "supply_cap",           # 4: / 200
+    "supply_left",          # 5: / 200
+    "supply_army",          # 6: / 200
+    "supply_workers",       # 7: / 200
+    "larva",                # 8: / 20 (0 for non-Zerg)
+    "workers",              # 9: / 100
+    "townhalls",            # 10: / 10
+    "gas_buildings",        # 11: / 20
+    "idle_workers",         # 12: / 50
+    "army_count",           # 13: own army units / 200 (non-worker, costs supply)
+    "enemy_count",          # 14: visible enemy units + structures / 200
+    "army_hp",              # 15: log hp+shield of those army units / log1p(20000)
+    "enemy_hp",             # 16: log hp+shield of those enemies / log1p(20000)
+    "race_self_terran",     # 17: one-hot
+    "race_self_zerg",       # 18: one-hot
+    "race_self_protoss",    # 19: one-hot
+    "race_self_random",     # 20: one-hot (random / other)
+    "race_enemy_terran",    # 21: one-hot
+    "race_enemy_zerg",      # 22: one-hot
+    "race_enemy_protoss",   # 23: one-hot
+    "race_enemy_random",    # 24: one-hot (random / other)
+    "upgrades_count",       # 25: log1p(n) / log1p(64); ids in Observation.upgrades
+    "alerts_count",         # 26: log1p(n) / log1p(8)
+    "alert_nuke",           # 27: NuclearLaunchDetected this step
+    "alert_nydus",          # 28: NydusWormDetected this step
+    "alert_building_attacked",  # 29: BuildingUnderAttack this step
+    "alert_unit_attacked",  # 30: UnitUnderAttack this step
+    "spawn_x",              # 31: start-location x (same frame as EN_X)
+    "spawn_y",              # 32: start-location y (same frame as EN_Y)
+    "score_total",          # 33: log total value / log1p(20000)
+    "killed_units",         # 34: log killed unit value / log1p(10000)
+    "killed_structures",    # 35: log killed structure value / log1p(10000)
+    "collected_minerals",   # 36: log / log1p(50000)
+    "collected_vespene",    # 37: log / log1p(50000)
+    "collection_rate_min",  # 38: log / log1p(5000)
+    "collection_rate_ves",  # 39: log / log1p(5000)
+    "apm",                  # 40: log current apm / log1p(1000)
+    "effect_count",         # 41: log1p(n "effects" plane zones) / log1p(8)
+    "lost_value",           # 42: log lost minerals+vespene / log1p(50000)
+    "spent_value",          # 43: log spent minerals+vespene / log1p(50000)
 ]
 SCALAR_DIM = len(SCALAR_FEATURE_NAMES)
+# sc2api.proto Alert values behind the alert_* flags.
+_ALERT_NUKE = 1  # NuclearLaunchDetected
+_ALERT_NYDUS = 2  # NydusWormDetected
+_ALERT_BUILDING_ATTACKED = 6  # BuildingUnderAttack
+_ALERT_UNIT_ATTACKED = 19  # UnitUnderAttack
 
 # Normalisation scales (documented once, used everywhere).
 cdef double SCALE_MINERALS = 20000.0
@@ -218,11 +241,13 @@ cdef double SCALE_BUFF_DURATION = 60.0
 cdef double SCALE_CARGO = 8.0
 cdef double SCALE_SPAWN_RADIUS = 4.0
 cdef double SCALE_DETECT = 16.0
-cdef double SCALE_POS_Z = 16.0
 cdef double SCALE_ORDER_LENGTH = 8.0
 cdef double SCALE_KILLED = 10000.0
 cdef double SCALE_VALUE_WIDE = 50000.0
 cdef double TWO_PI = 6.283185307179586
+# log1p of the spatial scales: denominators of the log-normalised planes.
+cdef double LOG_DENSITY = log1p(SCALE_DENSITY)
+cdef double LOG_CELL_HP = log1p(SCALE_CELL_HP)
 
 
 # -----------------------------------------------------------------------------
@@ -253,59 +278,6 @@ cdef inline double _log_norm_c(double value, double scale) noexcept nogil:
     return _clip01_c(log(1.0 + value) / denom)
 
 
-cpdef double _safe_ratio(double num, double den):
-    """Clipped ``num / den`` in ``[0, 1]`` (``0.0`` when ``den <= 0``)."""
-    return _safe_ratio_c(num, den)
-
-
-cpdef double _log_norm(double value, double scale):
-    """``log1p(value) / log1p(scale)`` clipped to ``[0, 1]``."""
-    return _log_norm_c(value, scale)
-
-
-cpdef cnp.ndarray _np_one_hot(cnp.ndarray targets, int nb_classes):
-    """One-hot encode integer ``targets`` into ``(*shape, nb_classes)``."""
-    targ = np.ascontiguousarray(targets, dtype=np.int64)
-    cdef cnp.int64_t[:] tflat = targ.ravel()
-    cdef Py_ssize_t n = tflat.shape[0]
-    cdef cnp.ndarray[cnp.float32_t, ndim=2] out = np.zeros(
-        (n, nb_classes), dtype=np.float32
-    )
-    cdef cnp.float32_t[:, :] out_view = out
-    cdef Py_ssize_t i
-    cdef cnp.int64_t idx
-    for i in range(n):
-        idx = tflat[i]
-        if 0 <= idx < nb_classes:
-            out_view[i, idx] = 1.0
-    return out.reshape(list(targ.shape) + [nb_classes])
-
-
-cpdef tuple _unit_pos_2d(u):
-    return (u._proto.pos.x, u._proto.pos.y)
-
-
-cpdef tuple _normalize_pos(double x, double y, double map_width, double map_height):
-    """Normalise map coordinates to ``[0, 1]``."""
-    cdef double denom_x = map_width - 1.0
-    cdef double denom_y = map_height - 1.0
-    if denom_x < 1.0:
-        denom_x = 1.0
-    if denom_y < 1.0:
-        denom_y = 1.0
-    return x / denom_x, y / denom_y
-
-
-cpdef _pad_to_length(object arr, int target_len):
-    """Pad ``arr`` along axis 0 with zeros up to ``target_len``."""
-    cdef tuple shp = tuple(np.shape(arr))
-    cdef int n = shp[0] if shp else 0
-    if n >= target_len:
-        return arr[:target_len]
-    pad = np.zeros((target_len - n,) + shp[1:], dtype=np.asarray(arr).dtype)
-    return np.concatenate([arr, pad], axis=0)
-
-
 cpdef cnp.ndarray _build_mask(int n, int max_n):
     """``1.0`` for the first ``min(n, max_n)`` rows, else ``0.0``."""
     cdef int fill_n = n if n < max_n else max_n
@@ -330,38 +302,163 @@ cpdef cnp.ndarray _ensure_hw_grid(
     raise ValueError(f"{name} has shape {(g0, g1)}, expected {(h, w)} or {(w, h)}.")
 
 
-cpdef cnp.ndarray _resize_nearest(cnp.ndarray stack, tuple size):
-    """Nearest-neighbour resize of a ``(C, H, W)`` stack.
+cdef inline object _u8_grid(object pixel_map, double map_width,
+                            double map_height, str name):
+    """python-sc2 ``PixelMap`` data as an ``(H, W)`` uint8 array (no copy
+    for the uint8 grids python-sc2 builds)."""
+    return _ensure_hw_grid(
+        np.asarray(pixel_map.data_numpy, dtype=np.uint8),
+        map_width, map_height, name,
+    )
 
-    Nearest (not bilinear) is deliberate: binary masks, presence planes and
-    density counts must not bleed fractional ghosts into neighbours.
+
+ctypedef fused grid_t:
+    cnp.uint8_t
+    cnp.float32_t
+
+
+cdef class _Frame:
+    """Per-size resampling frame, built once by ``Features._frame``.
+
+    ``scale`` is grid cells per world unit, the same on both axes. Each axis
+    has banded area weights: target cell ``t`` reads ``cnt[t]`` crop cells
+    from ``start[t]`` with weights ``w[t, k]``. ``static3`` holds the
+    resampled height, placement and playable planes; ``tmp`` is scratch.
     """
-    cdef cnp.ndarray[cnp.float32_t, ndim=3] src = np.ascontiguousarray(
-        stack, dtype=np.float32
-    )
-    cdef int c = src.shape[0]
-    cdef int h = src.shape[1]
-    cdef int w = src.shape[2]
-    cdef int new_h = size[0]
-    cdef int new_w = size[1]
-    if (h, w) == (new_h, new_w):
-        return src
+    cdef readonly double scale
+    cdef cnp.int32_t[::1] ys, yc, xs, xc
+    cdef cnp.float32_t[:, ::1] yw, xw, tmp
+    cdef cnp.float32_t[:, :, ::1] static3
 
-    cdef cnp.ndarray[cnp.int64_t, ndim=1] ys = (
-        (np.arange(new_h, dtype=np.float64) * h / new_h).astype(np.int64)
-    )
-    cdef cnp.ndarray[cnp.int64_t, ndim=1] xs = (
-        (np.arange(new_w, dtype=np.float64) * w / new_w).astype(np.int64)
-    )
-    np.clip(ys, 0, h - 1, out=ys)
-    np.clip(xs, 0, w - 1, out=xs)
-    return np.ascontiguousarray(src[:, ys[:, None], xs[None, :]], dtype=np.float32)
+
+cdef tuple _band_weights(int n_src, double scale, int n_dst):
+    """Banded area weights for one axis: ``(start, cnt, w)``.
+
+    Target cell ``t`` spans source ``[t / scale, (t + 1) / scale)``;
+    ``w[t, k]`` is the share of that span covered by source cell
+    ``start[t] + k``. Shares sum to 1 inside the source and fall to 0 past
+    it, which is the zero padding.
+    """
+    cdef int K = <int>ceil(1.0 / scale) + 1
+    start = np.zeros(n_dst, dtype=np.int32)
+    cnt = np.zeros(n_dst, dtype=np.int32)
+    w = np.zeros((n_dst, K), dtype=np.float32)
+    cdef cnp.int32_t[::1] st = start
+    cdef cnp.int32_t[::1] ct = cnt
+    cdef cnp.float32_t[:, ::1] wv = w
+    cdef int t, i, k
+    cdef double lo, hi, a, b
+    for t in range(n_dst):
+        lo = t / scale
+        hi = (t + 1) / scale
+        i = <int>floor(lo)
+        if i >= n_src:
+            continue  # pure padding
+        st[t] = i
+        k = 0
+        while k < K and i + k < n_src and i + k < hi:
+            a = lo if lo > i + k else i + k
+            b = hi if hi < i + k + 1 else i + k + 1
+            wv[t, k] = <float>((b - a) * scale)
+            k += 1
+        ct[t] = k
+    return start, cnt, w
+
+
+cdef void _area_resample(
+    const grid_t[:, :] src,
+    int y0,
+    int x0,
+    float mul,
+    const cnp.int32_t[::1] ys,
+    const cnp.int32_t[::1] yc,
+    const cnp.float32_t[:, ::1] yw,
+    const cnp.int32_t[::1] xs,
+    const cnp.int32_t[::1] xc,
+    const cnp.float32_t[:, ::1] xw,
+    cnp.float32_t[:, ::1] tmp,
+    cnp.float32_t[:, ::1] out,
+) noexcept nogil:
+    """Area-average the crop of ``src`` at ``(y0, x0)`` into ``out``.
+
+    Each source value is scaled by ``mul`` and clipped to ``[0, 1]`` first;
+    the result stays in ``[0, 1]`` (re-clipped against float rounding) and
+    is zero past the crop, so it needs no further masking. Averaging (not
+    nearest) keeps thin features such as one-cell walls as partial values.
+    Separable: columns into ``tmp``, then rows into ``out``.
+    """
+    cdef Py_ssize_t ph = tmp.shape[0]
+    cdef Py_ssize_t th = out.shape[0]
+    cdef Py_ssize_t tw = out.shape[1]
+    cdef Py_ssize_t r, t, k, c, i, n
+    cdef float acc, v, wk
+    for r in range(ph):
+        for t in range(tw):
+            acc = 0.0
+            i = x0 + xs[t]
+            n = xc[t]
+            for k in range(n):
+                v = src[y0 + r, i + k] * mul
+                if v > 1.0:
+                    v = 1.0
+                elif v < 0.0:
+                    v = 0.0
+                acc = acc + xw[t, k] * v
+            tmp[r, t] = acc
+    for t in range(th):
+        for c in range(tw):
+            out[t, c] = 0.0
+        i = ys[t]
+        n = yc[t]
+        for k in range(n):
+            wk = yw[t, k]
+            for c in range(tw):
+                out[t, c] += wk * tmp[i + k, c]
+        for c in range(tw):
+            if out[t, c] > 1.0:
+                out[t, c] = 1.0
+
+
+cdef inline float _lognorm_cell(float v, double denom) noexcept nogil:
+    """``log1p(v) / denom`` clipped to ``[0, 1]``; zero stays zero."""
+    if v <= 0.0:
+        return 0.0
+    v = <float>(log1p(v) / denom)
+    return 1.0 if v > 1.0 else v
+
+
+cdef void _lognorm_plane(cnp.float32_t[:, ::1] plane, double denom) noexcept nogil:
+    """Log-normalise every non-zero cell of ``plane`` in place."""
+    cdef Py_ssize_t y, x
+    for y in range(plane.shape[0]):
+        for x in range(plane.shape[1]):
+            if plane[y, x] != 0.0:
+                plane[y, x] = _lognorm_cell(plane[y, x], denom)
+
+
+cdef inline int _grid_index(float p, int n) noexcept nogil:
+    """Cell ``int(p * n)`` of a normalised coordinate, clamped to the grid."""
+    cdef int g = <int>(p * n)
+    if g < 0:
+        return 0
+    if g >= n:
+        return n - 1
+    return g
 
 
 cdef void _splat_disc(
-    cnp.float32_t[:, :] plane, double cx, double cy, double radius
+    cnp.float32_t[:, :] plane,
+    const cnp.float32_t[:, :] playable,
+    double cx,
+    double cy,
+    double radius,
 ) noexcept nogil:
-    """Stamp a filled binary disc centred on ``(cx, cy)`` (map units)."""
+    """Stamp a filled binary disc centred on ``(cx, cy)`` (grid cells),
+    skipping cells outside the playable area."""
+    # Keep the containing cell at small grid sizes: its centre is at most
+    # sqrt(0.5) cells from any point inside it.
+    if radius < 0.71:
+        radius = 0.71
     cdef int h = plane.shape[0]
     cdef int w = plane.shape[1]
     cdef int x0 = <int>(cx - radius)
@@ -382,14 +479,19 @@ cdef void _splat_disc(
         dy = (y + 0.5) - cy
         for x in range(x0, x1):
             dx = (x + 0.5) - cx
-            if dx * dx + dy * dy <= radius * radius:
+            if dx * dx + dy * dy <= radius * radius and playable[y, x] > 0.0:
                 plane[y, x] = 1.0
 
 
 cdef void _stamp_add_disc(
-    cnp.float32_t[:, :] plane, double cx, double cy, double radius
+    cnp.float32_t[:, :] plane,
+    const cnp.float32_t[:, :] playable,
+    double cx,
+    double cy,
+    double radius,
 ) noexcept nogil:
-    """Additively stamp a filled disc (overlaps accumulate)."""
+    """Additively stamp a filled disc (overlaps accumulate), skipping cells
+    outside the playable area."""
     cdef int h = plane.shape[0]
     cdef int w = plane.shape[1]
     cdef int x0 = <int>(cx - radius)
@@ -410,86 +512,148 @@ cdef void _stamp_add_disc(
         dy = (y + 0.5) - cy
         for x in range(x0, x1):
             dx = (x + 0.5) - cx
-            if dx * dx + dy * dy <= radius * radius:
+            if dx * dx + dy * dy <= radius * radius and playable[y, x] > 0.0:
                 plane[y, x] += 1.0
 
 
 cdef void _accumulate_unit_planes(
     cnp.float32_t[:, :, :] planes,
+    const cnp.float32_t[:, :] playable,
+    cnp.uint8_t[:, ::1] done,
     const cnp.float32_t[:, :] pos,
-    const cnp.float32_t[:] mask,
-    const cnp.float32_t[:] hp,
-    const cnp.int64_t[:] alliance,
-    const cnp.float32_t[:] selected,
-    const cnp.float32_t[:] has_buff,
-    int p_self,
-    int p_ally,
-    int p_neutral,
-    int p_enemy,
-    int p_den_self,
-    int p_den_enemy,
-    int p_hp_self,
-    int p_hp_enemy,
-    int p_selected,
-    int p_buffs,
+    const cnp.float32_t[:, :] aux,
+    double count_denom,
+    double hp_denom,
 ) noexcept nogil:
-    """Single summing pass of entity mass onto minimap feature planes.
+    """Sum entity mass onto the unit channels, then log-normalise them.
+
+    ``planes`` are the ten unit channels in ``SPATIAL_CHANNEL_NAMES`` order
+    (rel_self, rel_ally, rel_neutral, rel_enemy, density_self,
+    density_enemy, hp_self, hp_enemy, selected, unit_buffs). Every row is a
+    unit: ``pos`` holds grid-normalised x, y and ``aux`` rows start with
+    ``[hp_raw, alliance, selected, has_buff]``; ``done`` is a zeroed
+    scratch grid.
 
     These planes are PySC2-style map inputs (counts, hp mass, presence) —
     not the learned scatter connection, which splats transformer embeddings
     model-side (see the private note ``notes/scatter_connection.md``).
-    Counts and hp are *summed* per cell; normalisation to ``[0, 1]`` happens
-    afterwards in vectorised numpy.
+    Counts and hp are *summed* per cell, then each touched cell is
+    log-normalised once, so the cost scales with the unit count rather
+    than the grid size. Cells outside the playable area stay zero.
     """
     cdef int n = pos.shape[0]
     cdef int h = planes.shape[1]
     cdef int w = planes.shape[2]
     cdef int i, gx, gy, a
-    cdef float px, py
+    cdef float hp
     for i in range(n):
-        if mask[i] <= 0.5:
+        gx = _grid_index(pos[i, 0], w)
+        gy = _grid_index(pos[i, 1], h)
+        if playable[gy, gx] <= 0.0:
             continue
-        px = pos[i, 0]
-        py = pos[i, 1]
-        gx = <int>(px * w)
-        gy = <int>(py * h)
-        if gx < 0:
-            gx = 0
-        elif gx >= w:
-            gx = w - 1
-        if gy < 0:
-            gy = 0
-        elif gy >= h:
-            gy = h - 1
-        a = alliance[i]
-        if a == 0:
-            planes[p_self, gy, gx] = 1.0
-            planes[p_den_self, gy, gx] += 1.0
-            planes[p_hp_self, gy, gx] += hp[i]
-        elif a == 1:
-            planes[p_ally, gy, gx] = 1.0
-            planes[p_den_self, gy, gx] += 1.0
-            planes[p_hp_self, gy, gx] += hp[i]
+        hp = aux[i, 0]
+        a = <int>aux[i, 1]  # EC_ALLIANCE: 1 self, 2 ally, 3 neutral, 4 enemy
+        if a == 1:
+            planes[0, gy, gx] = 1.0  # rel_self
+            planes[4, gy, gx] += 1.0  # density_self
+            planes[6, gy, gx] += hp  # hp_self
         elif a == 2:
-            planes[p_neutral, gy, gx] = 1.0
+            planes[1, gy, gx] = 1.0  # rel_ally
+            planes[4, gy, gx] += 1.0
+            planes[6, gy, gx] += hp
+        elif a == 3:
+            planes[2, gy, gx] = 1.0  # rel_neutral
         else:
-            planes[p_enemy, gy, gx] = 1.0
-            planes[p_den_enemy, gy, gx] += 1.0
-            planes[p_hp_enemy, gy, gx] += hp[i]
-        if selected[i] > 0.5:
-            planes[p_selected, gy, gx] += 1.0
-        if has_buff[i] > 0.5:
-            planes[p_buffs, gy, gx] += 1.0
+            planes[3, gy, gx] = 1.0  # rel_enemy
+            planes[5, gy, gx] += 1.0  # density_enemy
+            planes[7, gy, gx] += hp  # hp_enemy
+        if aux[i, 2] > 0.5:
+            planes[8, gy, gx] += 1.0  # selected
+        if aux[i, 3] > 0.5:
+            planes[9, gy, gx] += 1.0  # unit_buffs
+    for i in range(n):
+        gx = _grid_index(pos[i, 0], w)
+        gy = _grid_index(pos[i, 1], h)
+        if playable[gy, gx] <= 0.0 or done[gy, gx]:
+            continue
+        done[gy, gx] = 1
+        planes[4, gy, gx] = _lognorm_cell(planes[4, gy, gx], count_denom)
+        planes[5, gy, gx] = _lognorm_cell(planes[5, gy, gx], count_denom)
+        planes[6, gy, gx] = _lognorm_cell(planes[6, gy, gx], hp_denom)
+        planes[7, gy, gx] = _lognorm_cell(planes[7, gy, gx], hp_denom)
+        planes[8, gy, gx] = _lognorm_cell(planes[8, gy, gx], count_denom)
+        planes[9, gy, gx] = _lognorm_cell(planes[9, gy, gx], count_denom)
 
 
-cdef inline int _alliance_idx(int alliance) noexcept nogil:
-    # python-sc2 alliance: 1=self, 2=ally, 3=neutral, 4=enemy -> 0..3.
-    cdef int a = alliance - 1
-    if a < 0:
+cdef inline int _alliance_cat(int alliance) noexcept nogil:
+    # EC_ALLIANCE: raw 1=self, 2=ally, 3=neutral, 4=enemy; 0 = unknown, so
+    # padding rows (all 0) never look like own units.
+    return alliance if 1 <= alliance <= 4 else 0
+
+
+cdef inline int _priority(int alliance) noexcept nogil:
+    # Entity slot order: self, ally, enemy, neutral, unknown.
+    if alliance == 1:
         return 0
-    if a > 3:
+    if alliance == 2:
+        return 1
+    if alliance == 4:
+        return 2
+    if alliance == 3:
         return 3
-    return a
+    return 4
+
+
+cdef inline int _clamp_owner(int owner) noexcept nogil:
+    # proto.owner capped to 0-15 (EC_OWNER).
+    return 0 if owner < 0 else (15 if owner > 15 else owner)
+
+
+_FIRST_TWO = itemgetter(0, 1)
+cdef set _WORKER_TYPES = {
+    UnitTypeId.SCV.value, UnitTypeId.PROBE.value, UnitTypeId.DRONE.value,
+    UnitTypeId.DRONEBURROWED.value,
+}
+
+
+cdef int _effect_type_idx(object ident):
+    """EC_TYPE of an effect row: ``ident`` is an ``EffectId``, or the name
+    of a python-sc2 fake effect."""
+    if isinstance(ident, str):
+        return _FAKE_EFFECT_TYPE.get(ident, NUM_UNIT_TYPES)
+    cdef int v = getattr(ident, "value", 0)
+    if 0 < v < NUM_EFFECT_TYPES:
+        return NUM_UNIT_TYPES + v
+    return NUM_UNIT_TYPES
+
+
+# Effects drawn on the effects plane: zones that can damage (or, for
+# blinding cloud, disable) the observing player's units. Friendly-fire
+# zones count whoever cast them; enemy-only zones count only when the enemy
+# cast them (DI-Star likewise skips its own liberator zones / lurker
+# spines). Scanner sweep, guardian shield, force field and time warp are not
+# danger and stay off the plane; every effect is an entity row regardless.
+# KD8 / parasitic bomb are python-sc2 fake effects.
+_FRIENDLY_FIRE_EFFECTS = frozenset({
+    "PSISTORMPERSISTENT", "NUKEPERSISTENT", "RAVAGERCORROSIVEBILECP",
+    "BLINDINGCLOUDCP",
+})
+_ENEMY_ONLY_EFFECTS = frozenset({
+    "LIBERATORTARGETMORPHDELAYPERSISTENT", "LIBERATORTARGETMORPHPERSISTENT",
+    "LURKERMP", "KD8CHARGE", "PARASITICBOMB",
+})
+
+
+cdef bint _is_danger_effect(object eff):
+    """True when ``eff`` (python-sc2 ``EffectData``) can hit own units."""
+    try:
+        ident = eff.id
+    except Exception:
+        return False
+    name = getattr(ident, "name", ident)  # EffectId enum, or str for fakes
+    if name in _FRIENDLY_FIRE_EFFECTS:
+        return True
+    return name in _ENEMY_ONLY_EFFECTS and bool(getattr(eff, "is_enemy", False))
 
 
 cdef inline int _race_slot(object race):
@@ -543,12 +707,18 @@ class Observation:
     - ``entity_features``: ``(1, MAX_ENTITIES, ENTITY_NUM_DIM)`` float32
     - ``entity_categorical``: ``(1, MAX_ENTITIES, ENTITY_CAT_DIM)`` int64
     - ``entity_mask``: ``(1, MAX_ENTITIES)`` float32
-    - ``entity_positions``: ``(1, MAX_ENTITIES, 2)`` float32, normalised.
-      Model-side scatter input: zero the embeddings with ``entity_mask``
-      *before* scattering (padding rows sit at cell ``(0, 0)``).
-    - ``spatial``: ``(1, NUM_SPATIAL_CHANNELS, 128, 128)`` float32
+    - ``entity_positions``: ``(1, MAX_ENTITIES, 2)`` float32, normalised to
+      the spatial grid: a unit sits in cell ``int(p * size)`` per axis, also
+      at any integer downsample of the grid. Model-side scatter input: zero
+      the embeddings with ``entity_mask`` *before* scattering (padding rows
+      sit at cell ``(0, 0)``).
+    - ``spatial``: ``(1, NUM_SPATIAL_CHANNELS, H, W)`` float32, 128x128 by
+      default
     - ``scalar``: ``(1, SCALAR_DIM)`` float32, see ``SCALAR_FEATURE_NAMES``
-    - ``unit_tags``: game tag per entity row
+    - ``upgrades``: ``(1, NUM_UPGRADES)`` float32 multi-hot of researched
+      upgrades, indexed by ``UPGRADE_DICT``
+    - ``unit_tags``: game tag per unit row (cargo rows included); effect
+      rows follow (rows ``len(unit_tags)`` up to the mask count)
     """
 
     entity_features: np.ndarray
@@ -557,6 +727,7 @@ class Observation:
     entity_positions: np.ndarray
     spatial: np.ndarray
     scalar: np.ndarray
+    upgrades: np.ndarray
     unit_tags: List[int]
 
 
@@ -576,29 +747,15 @@ class Features:
         self.map_width: float = float(self.ai.game_info.map_size[0])
         self.map_height: float = float(self.ai.game_info.map_size[1])
 
-        height_raw = np.asarray(
-            self.ai.game_info.terrain_height.data_numpy, dtype=np.float32
+        # Absolute height, raw byte / 255 as in AlphaStar: the same value
+        # means the same height on every map, and world z = 32 * v - 16,
+        # which EN_POS_Z mirrors.
+        self.height_np = (
+            _u8_grid(self.ai.game_info.terrain_height, self.map_width,
+                     self.map_height, "terrain_height").astype(np.float32)
+            / np.float32(255.0)
         )
-        height_np = np.asarray(
-            _ensure_hw_grid(height_raw, self.map_width, self.map_height,
-                            "terrain_height"),
-            dtype=np.float32,
-        )
-        h_min = float(height_np.min())
-        h_span = float(height_np.max() - height_np.min())
-        if h_span < 1e-6:
-            h_span = 1e-6
-        self.height_np = (height_np - h_min) / h_span
 
-        self.pathing_np = np.asarray(
-            _ensure_hw_grid(
-                np.asarray(self.ai.game_info.pathing_grid.data_numpy,
-                           dtype=np.float32),
-                self.map_width, self.map_height, "pathing_grid",
-            ),
-            dtype=np.float32,
-        )
-        self.pathing_np = np.clip(self.pathing_np, 0.0, 1.0)
         self.placement_np = np.asarray(
             _ensure_hw_grid(
                 np.asarray(self.ai.game_info.placement_grid.data_numpy,
@@ -608,11 +765,16 @@ class Features:
             dtype=np.float32,
         )
         self.placement_np = np.clip(self.placement_np, 0.0, 1.0)
-        self.playable_mask_np = self._build_playable_mask()
-        # Per-game caches: per-type statics (speed, structure flag),
-        # resized static planes per target size, and the fixed start.
-        self._type_cache: dict[int, tuple[float, int]] = {}
-        self._static_cache: dict[tuple[int, int], np.ndarray] = {}
+        # Playable rectangle in map cells. Entity x/y and the spatial stack
+        # are both expressed in this frame; x/y are divided by its longer
+        # side so both axes share one scale.
+        self._x0, self._y0, self._pw, self._ph = self._playable_rect()
+        self._extent = float(max(self._pw, self._ph))
+        # Per-game caches: per-type statics, order ability index,
+        # resampling frame per target size, and the fixed start.
+        self._type_cache = {}  # raw type -> _type_statics tuple
+        self._ability_cache = {}  # raw ability id -> ABILITY_DICT index
+        self._frame_cache = {}
         self._spawn: tuple[float, float] = self._spawn_xy()
 
     # ------------------------------------------------------------------
@@ -625,14 +787,22 @@ class Features:
         """Encode entities, spatial stack and scalar vector in one call."""
         if target_spatial_size is None:
             target_spatial_size = TARGET_SPATIAL_SIZE
+        cdef int th = target_spatial_size[0]
+        cdef int tw = target_spatial_size[1]
+        cdef double k
         ent, ent_cat, pos, mask, tags, aux = self._encode_entities(
             units=self.ai.all_units,
             max_units=MAX_ENTITIES,
             return_tags=True,
+            effects=getattr(getattr(self.ai, "state", None), "effects", None),
         )
+        # Entity x/y are size-independent; rescale them to this grid so a
+        # unit sits in cell int(p * size) on each axis. Square grids are
+        # exactly the identity, so skip the copy.
+        if th != tw:
+            k = self._extent * (<_Frame>self._frame(th, tw)).scale
+            pos = pos * np.array([k / tw, k / th], dtype=np.float32)
         spatial, n_effects = self._encode_spatial(
-            entity_positions=pos,
-            entity_mask=mask,
             entity_aux=aux,
             target_spatial_size=target_spatial_size,
         )
@@ -644,6 +814,7 @@ class Features:
             entity_positions=np.expand_dims(pos, axis=0),
             spatial=np.expand_dims(spatial, axis=0),
             scalar=np.expand_dims(scalar, axis=0),
+            upgrades=np.expand_dims(self._encode_upgrades(), axis=0),
             unit_tags=tags,
         )
 
@@ -656,72 +827,109 @@ class Features:
         units: Units,
         max_units: int,
         return_tags: bool = False,
+        effects=None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[List[int]], np.ndarray]:
         """Encode the visible entity set.
 
-        Returns ``(features, categorical, positions, mask, tags, aux)`` where
-        ``aux`` is a ``(n, 4)`` float32 helper of ``[hp_raw, alliance,
-        selected, has_buff]`` reused by the spatial scatter so per-unit
-        python state is only extracted once.
+        Returns ``(features, categorical, positions, mask, tags, aux)``.
+        Rows: units, then units loaded in transports (``EC_IN_CARGO = 1``,
+        at the transport's position), then one row per effect position.
+        ``tags[i]`` is the tag of unit / cargo row ``i``. Slots go to own and
+        allied units, then cargo, then effects, then enemy, then neutral
+        units.
+        ``aux`` is a ``(len(units), 6)`` float32 helper of ``[hp_raw,
+        alliance, selected, has_buff, x, y]`` for *every* unit in entity
+        order (not capped at ``max_units``), so the spatial unit planes see
+        units that did not fit the entity list. ``x, y`` match
+        ``EN_X, EN_Y``.
         """
-        cdef double denom_x = self.map_width - 1.0
-        cdef double denom_y = self.map_height - 1.0
-        if denom_x < 1.0:
-            denom_x = 1.0
-        if denom_y < 1.0:
-            denom_y = 1.0
+        # x/y frame: playable-area origin, divided by its longer side.
+        cdef double x0 = self._x0
+        cdef double y0 = self._y0
+        cdef double extent = self._extent
 
-        # One priming pass: tag map for order resolution plus per-type
-        # statics. movement_speed chains two objects and is_structure scans
-        # game data, so both are memoized per unit type across steps; the
-        # sort key below then stays allocation-free of property work.
-        # NOTE: movement_speed is a type static (excludes buffs/slow fields).
+        # Effect rows, as AlphaStar's add_effects_to_units: one per effect
+        # position. z is the terrain height there (effects carry no z).
+        # Sorted because state.effects is a set of objects (unstable order).
+        cdef list eff_rows = []
+        cdef const cnp.float32_t[:, :] hgt = self.height_np
+        cdef int hh = hgt.shape[0]
+        cdef int hw = hgt.shape[1]
+        cdef int etype, ealliance, eowner, gx, gy
+        cdef double er, wx, wy
+        for eff in effects or ():
+            try:
+                etype = _effect_type_idx(eff.id)
+                alli = eff.alliance
+                ealliance = _alliance_cat(getattr(alli, "value", alli))
+                er = float(eff.radius)
+                points = eff.positions
+            except Exception:
+                continue
+            try:
+                eowner = _clamp_owner(int(eff.owner))
+            except Exception:
+                eowner = 0
+            for pt in points:
+                wx = pt.x
+                wy = pt.y
+                gx = min(max(<int>wx, 0), hw - 1)
+                gy = min(max(<int>wy, 0), hh - 1)
+                eff_rows.append((
+                    etype, ealliance, eowner,
+                    _clip01_c((wx - x0) / extent),
+                    _clip01_c((wy - y0) / extent),
+                    er, hgt[gy, gx],
+                ))
+        eff_rows.sort()
+
+        # One priming pass over the protos: tag -> type index (order /
+        # addon / engaged targets), per-type statics memoized across steps,
+        # sort keys and loaded passengers. Everything after reads protos
+        # only: python-sc2 properties (orders, alliance, ...) rebuild
+        # objects on every new Unit, i.e. every step.
         cdef dict tag_to_type = {}
         cdef dict type_cache = self._type_cache
-        cdef object u
-        cdef set passenger_tags = set()
+        cdef list protos = []
+        cdef list keyed = []
+        cdef list cargo = []
+        cdef object u, proto, st, passengers, passenger
+        cdef int raw_type
+        cdef int idx = 0
         for u in units:
-            t = u._proto.unit_type
-            tag_to_type[u.tag] = UNIT_TYPE_DICT.get(t, 0)
-            if t not in type_cache:
-                try:
-                    type_speed = float(u.movement_speed)
-                except Exception:
-                    type_speed = 0.0
-                try:
-                    type_struct = 1 if u.is_structure else 0
-                except Exception:
-                    type_struct = 0
-                type_cache[t] = (type_speed, type_struct)
-            # Collect transported-unit tags so EC_IN_CARGO can be marked.
-            # proto.passengers is empty for non-transports; guards keep
-            # synthetic / partial protos cheap.
-            try:
-                passengers = u._proto.passengers
-            except Exception:
-                passengers = None
+            proto = u._proto
+            raw_type = proto.unit_type
+            st = type_cache.get(raw_type)
+            if st is None:
+                st = self._type_statics(u)
+            tag = proto.tag
+            tag_to_type[tag] = st[2]
+            protos.append(proto)
+            # Deterministic priority order so truncation is stable: own,
+            # ally, enemy, then neutral; buildings after units; then tag.
+            keyed.append((_priority(proto.alliance), st[1], tag, idx))
+            passengers = proto.passengers
             if passengers:
-                try:
-                    for passenger in passengers:
-                        try:
-                            passenger_tags.add(passenger.tag)
-                        except Exception:
-                            continue
-                except Exception:
-                    pass
+                for passenger in passengers:
+                    cargo.append((passenger.tag, idx, passenger, proto))
+            idx += 1
+        keyed.sort()
+        cargo.sort(key=_FIRST_TWO)
+        cdef list ordered = [protos[k[3]] for k in keyed]
 
-        # Deterministic priority order so truncation is stable: own units
-        # first, then ally / neutral / enemy, buildings after armies.
-        cdef list ordered = sorted(
-            units,
-            key=lambda u: (
-                _alliance_idx(u.alliance),
-                type_cache[u._proto.unit_type][1],
-                u.tag,
-            ),
-        )
         cdef int n_total = len(ordered)
-        cdef int n = n_total if n_total < max_units else max_units
+        # Slots: own + allied units (sorted first), cargo, effects, then
+        # the rest of `ordered`. Rows: units [0, n), cargo, effects.
+        cdef int n_friendly = 0
+        cdef int n_cargo = len(cargo)
+        cdef int n_eff = len(eff_rows)
+        if n_cargo or n_eff:
+            while (n_friendly < n_total and n_friendly < max_units
+                   and keyed[n_friendly][0] < 2):
+                n_friendly += 1
+            n_cargo = min(n_cargo, max_units - n_friendly)
+            n_eff = min(n_eff, max_units - n_friendly - n_cargo)
+        cdef int n = min(n_total, max_units - n_cargo - n_eff)
 
         cdef cnp.ndarray[cnp.float32_t, ndim=2] feats = np.zeros(
             (max_units, ENTITY_NUM_DIM), dtype=np.float32
@@ -733,33 +941,30 @@ class Features:
             (max_units, 2), dtype=np.float32
         )
         cdef cnp.ndarray[cnp.float32_t, ndim=2] aux = np.zeros(
-            (max_units, 4), dtype=np.float32
+            (n_total, 6), dtype=np.float32
         )
-        mask = _build_mask(n, max_units)
+        mask = _build_mask(n + n_cargo + n_eff, max_units)
         cdef list tags = [] if return_tags else None
 
-        cdef int i
-        cdef object proto, ability, target
-        cdef double x, y
-        cdef list buff_ids
-        cdef int n_buffs, order_ability, order_unit_type, raw_type
-        cdef double order_x, order_y, hp_raw, buff_remain0, speed
-        cdef int alliance
-        cdef int order_length, on_screen, is_blip, in_cargo
-        cdef int addon_tag, addon_type, engaged_tag, engaged_type, owner
-        cdef double order_progress, facing, facing_sin, facing_cos
-        cdef double pos_z, detect_range, mineral_c, vespene_c
-        cdef double initial_res, mined
+        cdef dict ability_cache = self._ability_cache
+        cdef int i, r
+        cdef object p, orders, first, buff_ids, ab
+        cdef double x, y, pos_z
+        cdef int n_buffs, buff0, buff1, order_ability, order_unit_type
+        cdef double order_x, order_y, order_progress, remain
+        cdef double dur0, buff_frac, facing
+        cdef int alliance, order_length, addon_type, engaged_type
+        cdef double mineral_c, vespene_c, initial_res, mined
 
         for i in range(n):
-            u = ordered[i]
-            proto = u._proto
-            x = proto.pos.x
-            y = proto.pos.y
-
-            alliance = _alliance_idx(u.alliance)
-
-            hp_raw = proto.health + proto.shield
+            proto = ordered[i]
+            p = proto.pos
+            x = p.x
+            y = p.y
+            pos_z = p.z
+            raw_type = proto.unit_type
+            st = type_cache[raw_type]
+            alliance = _alliance_cat(proto.alliance)
 
             # -- orders: queue length + first order (ability + target) --------
             # AlphaStar keeps 4x order_id + progress; we keep the first
@@ -769,149 +974,71 @@ class Features:
             order_unit_type = 0
             order_x = 0.0
             order_y = 0.0
-            order_length = 0
             order_progress = 0.0
-            try:
-                orders = u.orders
-            except Exception:
-                orders = None
-            if orders:
-                try:
-                    order_length = len(orders)
-                except Exception:
-                    order_length = 1
+            orders = proto.orders
+            order_length = len(orders)
+            if order_length:
                 if order_length > 8:
                     order_length = 8
                 first = orders[0]
-                try:
-                    order_progress = float(getattr(first, "progress", 0.0))
-                except Exception:
-                    order_progress = 0.0
+                order_progress = first.progress
                 if order_progress != order_progress:  # NaN guard
                     order_progress = 0.0
-                try:
-                    ability = first.ability
-                    ability = getattr(ability, "id", ability)
-                    ability = getattr(ability, "value", ability)
-                    order_ability = ABILITY_DICT.get(int(ability), 0)
-                except Exception:
-                    order_ability = 0
-                # Newer python-sc2 exposes a single `target` (tag int or
-                # point); older versions expose `target_unit_tag`.
-                target = getattr(first, "target_unit_tag", None)
-                if target is None:
-                    target = getattr(first, "target", None)
-                if isinstance(target, bool):
-                    pass
-                elif isinstance(target, int):
-                    order_unit_type = tag_to_type.get(target, 0)
-                elif target is not None:
-                    # Point target; missing coords fall through as 0.0.
-                    try:
-                        order_x = target.x / denom_x
-                        order_y = target.y / denom_y
-                    except Exception:
-                        pass
+                ab = ability_cache.get(first.ability_id)
+                if ab is None:
+                    ab = self._ability_index(first.ability_id)
+                order_ability = ab
+                if first.HasField("target_world_space_pos"):
+                    p = first.target_world_space_pos
+                    order_x = (p.x - x0) / extent
+                    order_y = (p.y - y0) / extent
+                else:
+                    order_unit_type = tag_to_type.get(first.target_unit_tag, 0)
 
-            # -- buffs: keep the first two ids (DI-Star keeps two). Note the
-            # raw API exposes buff_duration_remain as a single int scalar in
-            # game loops (not per buff, not seconds), so only slot 0 carries
-            # a duration; slot 1 is 0.0. Scaled by 60 loops (~2.7 s): 1.0
-            # means longer-lived, values below 1.0 mean expiring soon.
-            buff_ids = list(proto.buff_ids)
-            buff_remain0 = proto.buff_duration_remain
+            # -- buffs: keep the first two ids (DI-Star keeps two). The raw
+            # API has one remain / max duration pair, in game loops, so only
+            # slot 0 has a duration: remain / 60 loops (~2.7 s) and the share
+            # of it left (remain / max).
+            buff_ids = proto.buff_ids
             n_buffs = len(buff_ids)
             buff0 = 0
             buff1 = 0
             dur0 = 0.0
-            dur1 = 0.0
+            buff_frac = 0.0
             if n_buffs > 0:
                 buff0 = BUFF_DICT.get(buff_ids[0], 0)
-                dur0 = _clip01_c(buff_remain0 / SCALE_BUFF_DURATION)
-            if n_buffs > 1:
-                buff1 = BUFF_DICT.get(buff_ids[1], 0)
+                remain = proto.buff_duration_remain
+                dur0 = _clip01_c(remain / SCALE_BUFF_DURATION)
+                buff_frac = _safe_ratio_c(remain, proto.buff_duration_max)
+                if n_buffs > 1:
+                    buff1 = BUFF_DICT.get(buff_ids[1], 0)
 
-            # -- masks / attachments -----------------------------------------
-            # is_on_screen + is_blip feed AlphaStar's SELECTABLE /
-            # TARGETABLE_WITH_CAMERA masks; in_cargo marks transported units
-            # (no proto flag — resolved via the passenger tag set above).
-            try:
-                on_screen = 1 if proto.is_on_screen else 0
-            except Exception:
-                on_screen = 0
-            try:
-                is_blip = 1 if proto.is_blip else 0
-            except Exception:
-                is_blip = 0
-            try:
-                in_cargo = 1 if proto.tag in passenger_tags else 0
-            except Exception:
-                in_cargo = 0
-            try:
-                addon_tag = int(proto.add_on_tag)
-            except Exception:
-                addon_tag = 0
-            if addon_tag != 0:
-                addon_type = tag_to_type.get(addon_tag, 1)
-            else:
-                addon_type = 0
-            try:
-                engaged_tag = int(proto.engaged_target_tag)
-            except Exception:
-                engaged_tag = 0
-            if engaged_tag != 0:
-                engaged_type = tag_to_type.get(engaged_tag, 0)
-            else:
-                engaged_type = 0
-            try:
-                owner = int(proto.owner)
-            except Exception:
-                owner = 0
-            if owner < 0:
-                owner = 0
-            elif owner > 15:
-                owner = 15
+            addon_type = 0
+            tag = proto.add_on_tag
+            if tag:
+                addon_type = tag_to_type.get(tag, 1)
+            engaged_type = 0
+            engaged = proto.engaged_target_tag
+            if engaged:
+                engaged_type = tag_to_type.get(engaged, 0)
 
-            # -- facing as a sin/cos pair (no wrap discontinuity) -------------
-            facing = proto.facing % TWO_PI
-            facing_sin = sin(facing) * 0.5 + 0.5
-            facing_cos = cos(facing) * 0.5 + 0.5
-            try:
-                pos_z = float(proto.pos.z)
-            except Exception:
-                pos_z = 0.0
-            try:
-                detect_range = float(proto.detect_range)
-            except Exception:
-                detect_range = 0.0
-            try:
-                mineral_c = float(proto.mineral_contents)
-            except Exception:
-                mineral_c = 0.0
-            try:
-                vespene_c = float(proto.vespene_contents)
-            except Exception:
-                vespene_c = 0.0
-            # Type statics were primed above for every unit in this call.
-            raw_type = proto.unit_type
-            speed = type_cache[raw_type][0]
+            # -- mined resources: initial contents minus what is left ---------
+            mineral_c = proto.mineral_contents
+            vespene_c = proto.vespene_contents
             initial_res = _initial_resource_c(raw_type, mineral_c, vespene_c)
+            mined = 0.0
             if initial_res > 0.0:
                 mined = initial_res - (mineral_c + vespene_c)
                 if mined < 0.0:
                     mined = 0.0
-            else:
-                mined = 0.0
-            ideal = proto.ideal_harvesters
-            assigned = proto.assigned_harvesters
 
+            # Facing as a sin/cos pair (no wrap discontinuity).
+            facing = proto.facing % TWO_PI
             # Clipped: units at the map edge can otherwise exceed 1.0.
-            feats[i, EN_X] = _clip01_c(x / denom_x)
-            feats[i, EN_Y] = _clip01_c(y / denom_y)
-            # Optimistic proto reads: every field below always exists on a
-            # Unit proto (protobuf returns defaults); fail fast otherwise.
-            feats[i, EN_FACING_SIN] = _clip01_c(facing_sin)
-            feats[i, EN_FACING_COS] = _clip01_c(facing_cos)
+            feats[i, EN_X] = _clip01_c((x - x0) / extent)
+            feats[i, EN_Y] = _clip01_c((y - y0) / extent)
+            feats[i, EN_FACING_SIN] = _clip01_c(sin(facing) * 0.5 + 0.5)
+            feats[i, EN_FACING_COS] = _clip01_c(cos(facing) * 0.5 + 0.5)
             feats[i, EN_HP] = _safe_ratio_c(proto.health, proto.health_max)
             feats[i, EN_SHIELD] = _safe_ratio_c(proto.shield, proto.shield_max)
             feats[i, EN_ENERGY] = _safe_ratio_c(proto.energy, proto.energy_max)
@@ -923,23 +1050,22 @@ class Features:
             feats[i, EN_BUILD_PROGRESS] = _clip01_c(proto.build_progress)
             feats[i, EN_WEAPON_CD] = _clip01_c(
                 proto.weapon_cooldown / SCALE_WEAPON_CD)
-            feats[i, EN_SPEED] = _log_norm_c(speed, SCALE_SPEED)
-            feats[i, EN_MINERALS] = _log_norm_c(
-                proto.mineral_contents, SCALE_RESOURCE_CONTENTS)
-            feats[i, EN_VESPENE] = _log_norm_c(
-                proto.vespene_contents, SCALE_RESOURCE_CONTENTS)
-            feats[i, EN_HARVESTERS] = _safe_ratio_c(assigned, ideal)
+            feats[i, EN_SPEED] = _log_norm_c(st[0], SCALE_SPEED)
+            feats[i, EN_MINERALS] = _log_norm_c(mineral_c, SCALE_RESOURCE_CONTENTS)
+            feats[i, EN_VESPENE] = _log_norm_c(vespene_c, SCALE_RESOURCE_CONTENTS)
+            feats[i, EN_HARVESTERS] = _safe_ratio_c(
+                proto.assigned_harvesters, proto.ideal_harvesters)
             feats[i, EN_BUFF_DUR0] = dur0
-            feats[i, EN_BUFF_DUR1] = dur1
+            feats[i, EN_BUFF_FRAC] = buff_frac
             feats[i, EN_ORDER_X] = _clip01_c(order_x)
             feats[i, EN_ORDER_Y] = _clip01_c(order_y)
-            feats[i, EN_ENGAGED] = 1.0 if proto.engaged_target_tag != 0 else 0.0
+            feats[i, EN_ENGAGED] = 1.0 if engaged else 0.0
             feats[i, EN_ORDER_PROGRESS] = _clip01_c(order_progress)
             feats[i, EN_MINED] = _log_norm_c(mined, SCALE_RESOURCE_CONTENTS)
-            feats[i, EN_DETECT] = _log_norm_c(detect_range, SCALE_DETECT)
-            feats[i, EN_POS_Z] = _clip01_c(pos_z / SCALE_POS_Z)
+            feats[i, EN_DETECT] = _log_norm_c(proto.detect_range, SCALE_DETECT)
+            feats[i, EN_POS_Z] = _clip01_c((pos_z + 16.0) / 32.0)
 
-            cats[i, EC_TYPE] = UNIT_TYPE_DICT.get(raw_type, 0)
+            cats[i, EC_TYPE] = st[2]
             cats[i, EC_ALLIANCE] = alliance
             cats[i, EC_DISPLAY] = proto.display_type
             cats[i, EC_CLOAK] = proto.cloak
@@ -947,43 +1073,134 @@ class Features:
             cats[i, EC_ORDER_TARGET_UNIT] = order_unit_type
             cats[i, EC_BUFF0] = buff0
             cats[i, EC_BUFF1] = buff1
-            cats[i, EC_FLYING] = 1 if proto.is_flying else 0
-            cats[i, EC_BURROWED] = 1 if proto.is_burrowed else 0
-            cats[i, EC_HALLUC] = 1 if proto.is_hallucination else 0
-            cats[i, EC_ACTIVE] = 1 if proto.is_active else 0
-            cats[i, EC_POWERED] = 1 if proto.is_powered else 0
-            cats[i, EC_SELECTED] = 1 if proto.is_selected else 0
+            cats[i, EC_FLYING] = proto.is_flying
+            cats[i, EC_BURROWED] = proto.is_burrowed
+            cats[i, EC_HALLUC] = proto.is_hallucination
+            cats[i, EC_ACTIVE] = proto.is_active
+            cats[i, EC_POWERED] = proto.is_powered
+            cats[i, EC_SELECTED] = proto.is_selected
             cats[i, EC_ATK_UP] = proto.attack_upgrade_level
             cats[i, EC_ARMOR_UP] = proto.armor_upgrade_level
             cats[i, EC_SHIELD_UP] = proto.shield_upgrade_level
             cats[i, EC_ORDER_LENGTH] = order_length
-            cats[i, EC_ON_SCREEN] = on_screen
-            cats[i, EC_BLIP] = is_blip
-            cats[i, EC_IN_CARGO] = in_cargo
+            # is_on_screen + is_blip feed AlphaStar's SELECTABLE /
+            # TARGETABLE_WITH_CAMERA masks.
+            cats[i, EC_ON_SCREEN] = proto.is_on_screen
+            cats[i, EC_BLIP] = proto.is_blip
             cats[i, EC_ADDON] = addon_type
             cats[i, EC_ENGAGED_TYPE] = engaged_type
-            cats[i, EC_OWNER] = owner
+            cats[i, EC_OWNER] = _clamp_owner(proto.owner)
 
             pos[i, 0] = feats[i, EN_X]
             pos[i, 1] = feats[i, EN_Y]
-            aux[i, 0] = hp_raw
+            aux[i, 0] = proto.health + proto.shield
             aux[i, 1] = alliance
             aux[i, 2] = cats[i, EC_SELECTED]
             aux[i, 3] = 1.0 if n_buffs > 0 else 0.0
+            aux[i, 4] = feats[i, EN_X]
+            aux[i, 5] = feats[i, EN_Y]
 
             if return_tags:
                 tags.append(proto.tag)
 
+        # Units past the entity cap: only what the spatial planes need.
+        for i in range(n, n_total):
+            proto = ordered[i]
+            aux[i, 0] = proto.health + proto.shield
+            aux[i, 1] = _alliance_cat(proto.alliance)
+            aux[i, 2] = 1.0 if proto.is_selected else 0.0
+            aux[i, 3] = 1.0 if len(proto.buff_ids) > 0 else 0.0
+            aux[i, 4] = _clip01_c((proto.pos.x - x0) / extent)
+            aux[i, 5] = _clip01_c((proto.pos.y - y0) / extent)
+
+        # Cargo rows (AlphaStar's add_cargo_to_units): a loaded unit is not
+        # in the raw unit list, only in its transport's passengers. It sits
+        # at the transport, with its own type and hp / shield / energy.
+        for i in range(n_cargo):
+            r = n + i
+            passenger = cargo[i][2]
+            proto = cargo[i][3]
+            p = proto.pos
+            feats[r, EN_X] = _clip01_c((p.x - x0) / extent)
+            feats[r, EN_Y] = _clip01_c((p.y - y0) / extent)
+            feats[r, EN_HP] = _safe_ratio_c(passenger.health, passenger.health_max)
+            feats[r, EN_SHIELD] = _safe_ratio_c(
+                passenger.shield, passenger.shield_max)
+            feats[r, EN_ENERGY] = _safe_ratio_c(
+                passenger.energy, passenger.energy_max)
+            feats[r, EN_POS_Z] = _clip01_c((p.z + 16.0) / 32.0)
+            cats[r, EC_TYPE] = UNIT_TYPE_DICT.get(passenger.unit_type, 0)
+            cats[r, EC_ALLIANCE] = _alliance_cat(proto.alliance)
+            cats[r, EC_IN_CARGO] = 1
+            cats[r, EC_OWNER] = _clamp_owner(proto.owner)
+            pos[r, 0] = feats[r, EN_X]
+            pos[r, 1] = feats[r, EN_Y]
+            if return_tags:
+                tags.append(passenger.tag)
+
+        # Effect rows after the units: type, alliance, owner, x/y, radius
+        # (same scale as units) and z; everything else stays 0.
+        cdef double ex, ey, ez
+        for i in range(n_eff):
+            r = n + n_cargo + i
+            etype, ealliance, eowner, ex, ey, er, ez = eff_rows[i]
+            feats[r, EN_X] = ex
+            feats[r, EN_Y] = ey
+            feats[r, EN_RADIUS] = _log_norm_c(er, 4.0)
+            feats[r, EN_POS_Z] = ez
+            cats[r, EC_TYPE] = etype
+            cats[r, EC_ALLIANCE] = ealliance
+            cats[r, EC_OWNER] = eowner
+            pos[r, 0] = ex
+            pos[r, 1] = ey
+
         return feats, cats, pos, mask, tags, aux
+
+    def _type_statics(self, u):
+        """``(speed, is_structure, type index, is_army)`` for ``u``'s type,
+        memoized in ``_type_cache`` (game data, fixed per game). Army = a
+        non-worker unit type that costs supply."""
+        raw_type = u._proto.unit_type
+        try:
+            speed = float(u.movement_speed)
+        except Exception:
+            speed = 0.0
+        try:
+            struct = 1 if u.is_structure else 0
+        except Exception:
+            struct = 0
+        try:
+            food = float(u._type_data._proto.food_required)
+        except Exception:
+            food = 0.0
+        army = 1 if food > 0.0 and not struct and raw_type not in _WORKER_TYPES else 0
+        st = (speed, struct, UNIT_TYPE_DICT.get(raw_type, 0), army)
+        self._type_cache[raw_type] = st
+        return st
+
+    def _ability_index(self, ability_id):
+        """``ABILITY_DICT`` index of an order's ability, after python-sc2's
+        generic remap (e.g. HARVEST_GATHER_SCV -> HARVEST_GATHER), cached."""
+        rid = ability_id
+        try:
+            remap = self.ai.game_data.abilities[ability_id]._proto.remaps_to_ability_id
+            if remap:
+                rid = remap
+        except Exception:
+            pass
+        idx = ABILITY_DICT.get(rid, 0)
+        self._ability_cache[ability_id] = idx
+        return idx
 
     # ------------------------------------------------------------------
     # Spatial
     # ------------------------------------------------------------------
 
-    def _build_playable_mask(self) -> np.ndarray:
+    def _playable_rect(self):
+        """Playable area as ``(x0, y0, width, height)`` in map cells, clipped
+        to the map; the full map when none is reported."""
         h = int(self.map_height)
         w = int(self.map_width)
-        mask = np.zeros((h, w), dtype=np.float32)
         area = self.ai.game_info.playable_area
         if (
             hasattr(area, "x")
@@ -1011,13 +1228,49 @@ class Features:
         x1 = max(0, min(w, x1))
         y0 = max(0, min(h, y0))
         y1 = max(0, min(h, y1))
-        if x1 > x0 and y1 > y0:
-            mask[y0:y1, x0:x1] = 1.0
-        return mask
+        if x1 <= x0 or y1 <= y0:
+            return 0, 0, w, h
+        return x0, y0, x1 - x0, y1 - y0
+
+    def _frame(self, int th, int tw):
+        """``_Frame`` for a ``(th, tw)`` grid, built once per size.
+
+        The playable area fits with one scale on both axes, top-left
+        aligned, and the short side is zero-padded. Height, placement and
+        playable never change mid-game, so they are resampled here once.
+        """
+        cdef _Frame fr = self._frame_cache.get((th, tw))
+        cdef int x0 = self._x0
+        cdef int y0 = self._y0
+        cdef int pw = self._pw
+        cdef int ph = self._ph
+        cdef int i, oy, ox
+        cdef const cnp.float32_t[:, :] src
+        if fr is not None:
+            return fr
+        if th < 1 or tw < 1:
+            raise ValueError(
+                f"target_spatial_size must be positive, got {(th, tw)}"
+            )
+        fr = _Frame()
+        fr.scale = min(tw / <double>pw, th / <double>ph)
+        fr.ys, fr.yc, fr.yw = _band_weights(ph, fr.scale, th)
+        fr.xs, fr.xc, fr.xw = _band_weights(pw, fr.scale, tw)
+        fr.tmp = np.empty((ph, tw), dtype=np.float32)
+        fr.static3 = np.empty((3, th, tw), dtype=np.float32)
+        for i, (plane, oy, ox) in enumerate((
+            (self.height_np, y0, x0),
+            (self.placement_np, y0, x0),
+            (np.ones((ph, pw), dtype=np.float32), 0, 0),  # playable
+        )):
+            src = np.asarray(plane, dtype=np.float32)
+            _area_resample(src, oy, ox, 1.0, fr.ys, fr.yc, fr.yw,
+                           fr.xs, fr.xc, fr.xw, fr.tmp, fr.static3[i])
+        self._frame_cache[(th, tw)] = fr
+        return fr
 
     def _spawn_xy(self) -> tuple[float, float]:
-        """Start location in map units (camera proxy — python-sc2 exposes
-        no live camera). Falls back to map centre."""
+        """Start location in map units. Falls back to map centre."""
         for candidate in (
             getattr(self.ai, "start_location", None),
             getattr(getattr(self.ai, "game_info", None),
@@ -1034,85 +1287,61 @@ class Features:
         except Exception:
             return self.map_width / 2.0, self.map_height / 2.0
 
-    def _encode_spatial(
-        self,
-        entity_positions: np.ndarray,
-        entity_mask: np.ndarray,
-        entity_aux: np.ndarray,
-        target_spatial_size: tuple[int, int] = TARGET_SPATIAL_SIZE,
-    ) -> tuple:
+    def _encode_spatial(self, entity_aux, target_spatial_size=TARGET_SPATIAL_SIZE):
         """Build the ``(C, H, W)`` map stack; see ``SPATIAL_CHANNEL_NAMES``.
 
-        Dense static planes are resized; sparse unit planes are scattered
-        directly at target resolution so no unit is lost to downsampling.
+        Grids are cropped to the playable area and area-averaged onto the
+        target size with one scale for both axes (see ``_frame``); unit and
+        disc planes are drawn straight onto the target grid in that frame.
+        Unit planes come from ``entity_aux`` (every unit, see
+        ``_encode_entities``), so they do not depend on the entity cap; a
+        unit sits in the same cell ``entity_positions`` points to.
 
         Returns ``(stack, n_effects)`` where the count is the number of
-        persistent-effect objects (storms, biles, nukes, ...) drawn onto
-        the effect plane.
+        damaging effects drawn onto the effect plane.
         """
-        cdef int h = int(self.map_height)
-        cdef int w = int(self.map_width)
         cdef int th = int(target_spatial_size[0])
         cdef int tw = int(target_spatial_size[1])
-        cdef double sx = tw / float(w) if w > 0 else 1.0
-        cdef double sy = th / float(h) if h > 0 else 1.0
+        cdef int ix0 = self._x0
+        cdef int iy0 = self._y0
+        cdef double x0 = ix0
+        cdef double y0 = iy0
+        cdef _Frame fr = self._frame(th, tw)
+        cdef double s = fr.scale
+        cdef double mw = self.map_width
+        cdef double mh = self.map_height
+        cdef const cnp.uint8_t[:, :] grid
+        # Every plane is written straight into this stack, final values
+        # only (channel numbers as in SPATIAL_CHANNEL_NAMES). Drawn planes
+        # skip cells outside the playable area (channel 3) as they go.
+        stack = np.zeros((NUM_SPATIAL_CHANNELS, th, tw), dtype=np.float32)
+        cdef cnp.float32_t[:, :, ::1] st = stack
+        cdef cnp.float32_t[:, ::1] playable = st[3]
 
-        # -- dense static planes: height/pathing/placement/playable never
-        # change mid-game, so resize once per target size and cache. Only
-        # visibility/creep are rebuilt every step.
-        cdef tuple static_key = (th, tw)
-        static4 = self._static_cache.get(static_key)
-        if static4 is None:
-            native4 = np.zeros((4, h, w), dtype=np.float32)
-            native4[0] = self.height_np
-            native4[1] = self.pathing_np
-            native4[2] = self.placement_np
-            native4[3] = self.playable_mask_np
-            if (h, w) != (th, tw):
-                native4 = _resize_nearest(native4, (th, tw))
-            static4 = np.ascontiguousarray(native4, dtype=np.float32)
-            self._static_cache[static_key] = static4
-        playable_t = np.ascontiguousarray(static4[3], dtype=np.float32)
+        # -- dense planes (0-5): height / placement / playable come from the
+        # per-size cache; pathable (python-sc2 refreshes it every step),
+        # visibility (0/1/2 enum -> x0.5) and creep are resampled from the
+        # raw uint8 grids without copies.
+        st[0, :, :] = fr.static3[0, :, :]
+        st[2, :, :] = fr.static3[1, :, :]
+        st[3, :, :] = fr.static3[2, :, :]
+        grid = _u8_grid(self.ai.game_info.pathing_grid, mw, mh, "pathing_grid")
+        _area_resample(grid, iy0, ix0, 1.0, fr.ys, fr.yc, fr.yw,
+                       fr.xs, fr.xc, fr.xw, fr.tmp, st[1])
         try:
-            vis = np.asarray(
-                _ensure_hw_grid(
-                    np.asarray(self.ai.state.visibility.data_numpy,
-                               dtype=np.float32),
-                    self.map_width, self.map_height, "visibility",
-                ),
-                dtype=np.float32,
-            )
-            vis = np.nan_to_num(vis, nan=0.0, posinf=0.0, neginf=0.0) / 2.0
-            # Visibility is a 0/1/2 enum in python-sc2; clip so a future
-            # 0-255 change degrades to saturated instead of >1.0 planes.
-            vis = np.clip(vis, 0.0, 1.0)
+            grid = _u8_grid(self.ai.state.visibility, mw, mh, "visibility")
+            _area_resample(grid, iy0, ix0, 0.5, fr.ys, fr.yc, fr.yw,
+                           fr.xs, fr.xc, fr.xw, fr.tmp, st[4])
         except Exception:
-            vis = np.zeros((h, w), dtype=np.float32)
+            pass  # plane stays zero
         try:
-            creep = np.asarray(
-                _ensure_hw_grid(
-                    np.asarray(self.ai.state.creep.data_numpy,
-                               dtype=np.float32),
-                    self.map_width, self.map_height, "creep",
-                ),
-                dtype=np.float32,
-            )
-            creep = np.clip(
-                np.nan_to_num(creep, nan=0.0, posinf=0.0, neginf=0.0),
-                0.0, 1.0,
-            )
+            grid = _u8_grid(self.ai.state.creep, mw, mh, "creep")
+            _area_resample(grid, iy0, ix0, 1.0, fr.ys, fr.yc, fr.yw,
+                           fr.xs, fr.xc, fr.xw, fr.tmp, st[5])
         except Exception:
-            creep = np.zeros((h, w), dtype=np.float32)
-        if (h, w) != (th, tw):
-            dyn = _resize_nearest(
-                np.stack([vis, creep]).astype(np.float32), (th, tw))
-        else:
-            dyn = np.stack([vis, creep]).astype(np.float32)
+            pass
 
-        # -- power: stamp discs at psionic-matrix sources (target res) ----------
-        cdef cnp.ndarray[cnp.float32_t, ndim=2] power = np.zeros(
-            (th, tw), dtype=np.float32
-        )
+        # -- power (6): discs at psionic-matrix sources --------------------------
         try:
             sources = list(
                 getattr(getattr(self.ai, "state", None),
@@ -1122,54 +1351,34 @@ class Features:
             sources = []
         for source in sources:
             pos = source.position
-            pos_x, pos_y = float(pos.x), float(pos.y)
-            _splat_disc(power, pos_x * sx, pos_y * sy,
-                        float(source.radius) * (sx + sy) * 0.5)
+            _splat_disc(st[6], playable, (pos.x - x0) * s, (pos.y - y0) * s,
+                        source.radius * s)
 
-        # -- summing scatter of entity mass, straight at target res -------------
-        cdef cnp.ndarray[cnp.float32_t, ndim=3] scatter = np.zeros(
-            (10, th, tw), dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=2] pos_c = np.ascontiguousarray(
-            entity_positions, dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=1] mask_c = np.ascontiguousarray(
-            entity_mask, dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=2] aux_c = np.ascontiguousarray(
-            entity_aux, dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=1] hp_c = np.ascontiguousarray(
-            aux_c[:, 0], dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.int64_t, ndim=1] al_c = np.ascontiguousarray(
-            aux_c[:, 1], dtype=np.int64
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=1] sel_c = np.ascontiguousarray(
-            aux_c[:, 2], dtype=np.float32
-        )
-        cdef cnp.ndarray[cnp.float32_t, ndim=1] buf_c = np.ascontiguousarray(
-            aux_c[:, 3], dtype=np.float32
-        )
+        # -- units (7-16): summed mass of every unit, log-normalised per cell ---
+        aux = np.asarray(entity_aux, dtype=np.float32)
+        grid_pos = aux[:, 4:6]
+        if th != tw:
+            # Same float32 rescale as build_observation's entity_positions,
+            # so plane cells and scatter cells agree exactly.
+            k = self._extent * s
+            grid_pos = grid_pos * np.array([k / tw, k / th], dtype=np.float32)
         _accumulate_unit_planes(
-            scatter, pos_c, mask_c, hp_c, al_c, sel_c, buf_c,
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+            st[7:17],
+            playable,
+            np.zeros((th, tw), dtype=np.uint8),
+            grid_pos,
+            aux,
+            LOG_DENSITY,
+            LOG_CELL_HP,
         )
 
-        # -- spawn marker (target res; start location is fixed per game) --------
-        cdef cnp.ndarray[cnp.float32_t, ndim=2] spawn = np.zeros(
-            (th, tw), dtype=np.float32
-        )
+        # -- spawn (17): start location is fixed per game ------------------------
         spawn_x, spawn_y = self._spawn
-        _splat_disc(spawn, spawn_x * sx, spawn_y * sy,
-                    SCALE_SPAWN_RADIUS * (sx + sy) * 0.5)
+        _splat_disc(st[17], playable, (spawn_x - x0) * s, (spawn_y - y0) * s,
+                    SCALE_SPAWN_RADIUS * s)
 
-        # -- persistent effects (storms, biles, nukes, liberator zones) ---------
-        # Radius-aware additive discs at target res. No alliance split:
-        # nearly all such effects damage both sides, so this plane means
-        # danger, whoever cast it.
-        # Plain object: reassigned by the float64 log1p normalisation below.
-        eff_plane = np.zeros((th, tw), dtype=np.float32)
+        # -- effects (18): damage zones that can hit own units ------------------
+        # Radius-aware additive discs; see _is_danger_effect for the filter.
         cdef int n_effects = 0
         cdef double eff_radius, r_t, px, py
         try:
@@ -1179,6 +1388,8 @@ class Features:
         except Exception:
             effects = []
         for eff in effects:
+            if not _is_danger_effect(eff):
+                continue
             try:
                 eff_radius = float(getattr(eff, "radius", 0.0))
             except Exception:
@@ -1192,38 +1403,19 @@ class Features:
             if not eff_positions:
                 continue
             n_effects += 1
-            r_t = eff_radius * (sx + sy) * 0.5
+            r_t = eff_radius * s
             if r_t < 1.0:
                 r_t = 1.0  # guarantee at least the centre cell
             for p in eff_positions:
                 try:
-                    px = float(p.x) * sx
-                    py = float(p.y) * sy
+                    px = (float(p.x) - x0) * s
+                    py = (float(p.y) - y0) * s
                 except Exception:
                     continue
-                _stamp_add_disc(eff_plane, px, py, r_t)
-        eff_plane = np.log1p(eff_plane) / np.log1p(SCALE_DENSITY)
-
-        # -- normalise count / mass planes into [0, 1] --------------------------
-        scatter[4] = np.log1p(scatter[4]) / np.log1p(SCALE_DENSITY)
-        scatter[5] = np.log1p(scatter[5]) / np.log1p(SCALE_DENSITY)
-        scatter[6] = np.log1p(scatter[6]) / np.log1p(SCALE_CELL_HP)
-        scatter[7] = np.log1p(scatter[7]) / np.log1p(SCALE_CELL_HP)
-        scatter[8] = np.log1p(scatter[8]) / np.log1p(SCALE_DENSITY)
-        scatter[9] = np.log1p(scatter[9]) / np.log1p(SCALE_DENSITY)
-
-        stack = np.concatenate(
-            [np.asarray(static4, dtype=np.float32),
-             np.asarray(dyn, dtype=np.float32),
-             power[None, :, :],
-             np.asarray(scatter, dtype=np.float32),
-             spawn[None, :, :],
-             np.asarray(eff_plane, dtype=np.float32)[None, :, :]],
-            axis=0,
-        )
-        stack *= playable_t[None, :, :]
-        np.clip(stack, 0.0, 1.0, out=stack)
-        return (np.ascontiguousarray(stack, dtype=np.float32), n_effects)
+                _stamp_add_disc(st[18], playable, px, py, r_t)
+        if n_effects > 0:
+            _lognorm_plane(st[18], LOG_DENSITY)
+        return (stack, n_effects)
 
     # ------------------------------------------------------------------
     # Scalar / player state
@@ -1247,80 +1439,54 @@ class Features:
             except Exception:
                 return float(default)
 
-        minerals = _f("minerals")
-        vespene = _f("vespene")
-        supply_used = _f("supply_used")
-        supply_cap = _f("supply_cap")
-        supply_left = _f("supply_left")
-        supply_army = _f("supply_army")
-        supply_workers = _f("supply_workers")
-
         def _len(name):
             try:
                 return float(len(getattr(ai, name)))
             except Exception:
                 return 0.0
 
-        n_workers = _len("workers")
-        n_townhalls = _len("townhalls")
-        n_gas = _len("gas_buildings")
-        n_army = _len("army")
-        n_enemy = _len("all_enemy_units")
-        n_larva = _len("larva")
-        idle_workers = _f("idle_worker_count")
-
+        # Own army: non-worker unit types that cost supply (no overlords,
+        # larva, eggs or MULEs); type statics are memoized per game.
+        cdef double n_army = 0.0
         cdef double army_hp = 0.0
         cdef double enemy_hp = 0.0
+        cdef dict type_cache = self._type_cache
         try:
-            for u in ai.army:
-                army_hp += float(u.health) + float(u.shield)
+            own = ai.units
         except Exception:
-            pass
+            own = ()
+        for u in own:
+            st = type_cache.get(u._proto.unit_type)
+            if st is None:
+                st = self._type_statics(u)
+            if st[3]:
+                n_army += 1.0
+                army_hp += u._proto.health + u._proto.shield
         try:
-            for u in ai.all_enemy_units:
-                enemy_hp += float(u.health) + float(u.shield)
+            enemies = ai.all_enemy_units
         except Exception:
-            pass
+            enemies = ()
+        for u in enemies:
+            enemy_hp += u._proto.health + u._proto.shield
 
         race_self = [0.0, 0.0, 0.0, 0.0]
         race_enemy = [0.0, 0.0, 0.0, 0.0]
         race_self[_race_slot(getattr(ai, "race", None))] = 1.0
         race_enemy[_race_slot(getattr(ai, "enemy_race", None))] = 1.0
 
-        # Upgrades: count + hashed 8-bucket multi-hot (306 ids are too many
-        # for a flat multi-hot; hashing preserves co-occurrence signal).
-        upgrade_buckets = [0.0] * 8
-        n_upgrades = 0.0
         try:
-            upgrade_iter = list(ai.state.upgrades)
+            n_upgrades = float(len(ai.state.upgrades))
         except Exception:
-            upgrade_iter = []
-        for up in upgrade_iter:
-            try:
-                v = int(getattr(up, "value", up))
-            except Exception:
-                continue
-            upgrade_buckets[v % 8] += 1.0
-            n_upgrades += 1.0
+            n_upgrades = 0.0
 
-        n_alerts = 0.0
-        alert_severity = 0.0
+        # Alerts are proto enum ints; flag the ones that call for a reaction
+        # (the rest, e.g. TrainUnitComplete, show up in other features).
         try:
-            alerts = list(ai.state.alerts)
+            alerts = {getattr(a, "value", a) for a in ai.state.alerts}
         except Exception:
-            alerts = []
-        for alert in alerts:
-            n_alerts += 1.0
-            try:
-                alert_severity = max(alert_severity,
-                                     float(getattr(alert, "value", alert)))
-            except Exception:
-                continue
-        alert_severity = min(alert_severity / 25.0, 1.0)
+            alerts = set()
 
         spawn_x, spawn_y = self._spawn
-        denom_x = self.map_width - 1.0 if self.map_width > 1.0 else 1.0
-        denom_y = self.map_height - 1.0 if self.map_height > 1.0 else 1.0
 
         def _score(name):
             try:
@@ -1352,49 +1518,56 @@ class Features:
                 lost_value += _score(f"lost_vespene_{_cat}")
             spent_value = _score("spent_minerals") + _score("spent_vespene")
 
-        arr = np.empty((SCALAR_DIM,), dtype=np.float32)
-        arr[0] = min(loop / SCALE_GAME_LOOP, 1.0)
-        arr[1] = min(_f("time") / SCALE_GAME_TIME, 1.0)
-        arr[2] = _log_norm_c(minerals, SCALE_MINERALS)
-        arr[3] = _log_norm_c(vespene, SCALE_MINERALS)
-        arr[4] = min(supply_used / SCALE_SUPPLY, 1.0)
-        arr[5] = min(supply_cap / SCALE_SUPPLY, 1.0)
-        arr[6] = min(max(supply_left, 0.0) / SCALE_SUPPLY, 1.0)
-        arr[7] = min(supply_army / SCALE_SUPPLY, 1.0)
-        arr[8] = min(supply_workers / SCALE_SUPPLY, 1.0)
-        arr[9] = min(n_larva / 20.0, 1.0)
-        arr[10] = min(n_workers / 100.0, 1.0)
-        arr[11] = min(n_townhalls / 10.0, 1.0)
-        arr[12] = min(n_gas / 20.0, 1.0)
-        arr[13] = min(idle_workers / 50.0, 1.0)
-        arr[14] = min(n_army / 200.0, 1.0)
-        arr[15] = min(n_enemy / 200.0, 1.0)
-        arr[16] = _log_norm_c(army_hp, SCALE_HP_MASS)
-        arr[17] = _log_norm_c(enemy_hp, SCALE_HP_MASS)
-        arr[18] = race_self[0]
-        arr[19] = race_self[1]
-        arr[20] = race_self[2]
-        arr[21] = race_self[3]
-        arr[22] = race_enemy[0]
-        arr[23] = race_enemy[1]
-        arr[24] = race_enemy[2]
-        arr[25] = race_enemy[3]
-        arr[26] = float(np.log1p(n_upgrades) / np.log1p(64.0))
-        for b in range(8):
-            arr[27 + b] = float(np.log1p(upgrade_buckets[b]) / np.log1p(16.0))
-        arr[35] = float(np.log1p(n_alerts) / np.log1p(8.0))
-        arr[36] = alert_severity
-        arr[37] = min(max(spawn_x / denom_x, 0.0), 1.0)
-        arr[38] = min(max(spawn_y / denom_y, 0.0), 1.0)
-        arr[39] = _log_norm_c(total_value, SCALE_MINERALS)
-        arr[40] = _log_norm_c(killed_units, SCALE_KILLED)
-        arr[41] = _log_norm_c(killed_structures, SCALE_KILLED)
-        arr[42] = _log_norm_c(collected_min, SCALE_VALUE_WIDE)
-        arr[43] = _log_norm_c(collected_ves, SCALE_VALUE_WIDE)
-        arr[44] = _log_norm_c(rate_min, 5000.0)
-        arr[45] = _log_norm_c(rate_ves, 5000.0)
-        arr[46] = _log_norm_c(apm, 1000.0)
-        arr[47] = float(np.log1p(max(n_effects, 0.0)) / np.log1p(8.0))
-        arr[48] = _log_norm_c(lost_value, SCALE_VALUE_WIDE)
-        arr[49] = _log_norm_c(spent_value, SCALE_VALUE_WIDE)
-        return arr
+        # In SCALAR_FEATURE_NAMES order.
+        return np.array([
+            min(loop / SCALE_GAME_LOOP, 1.0),
+            _log_norm_c(_f("minerals"), SCALE_MINERALS),
+            _log_norm_c(_f("vespene"), SCALE_MINERALS),
+            min(_f("supply_used") / SCALE_SUPPLY, 1.0),
+            min(_f("supply_cap") / SCALE_SUPPLY, 1.0),
+            min(max(_f("supply_left"), 0.0) / SCALE_SUPPLY, 1.0),
+            min(_f("supply_army") / SCALE_SUPPLY, 1.0),
+            min(_f("supply_workers") / SCALE_SUPPLY, 1.0),
+            min(_len("larva") / 20.0, 1.0),
+            min(_len("workers") / 100.0, 1.0),
+            min(_len("townhalls") / 10.0, 1.0),
+            min(_len("gas_buildings") / 20.0, 1.0),
+            min(_f("idle_worker_count") / 50.0, 1.0),
+            min(n_army / 200.0, 1.0),
+            min(_len("all_enemy_units") / 200.0, 1.0),
+            _log_norm_c(army_hp, SCALE_HP_MASS),
+            _log_norm_c(enemy_hp, SCALE_HP_MASS),
+            *race_self,
+            *race_enemy,
+            _log_norm_c(n_upgrades, 64.0),
+            _log_norm_c(len(alerts), 8.0),
+            1.0 if _ALERT_NUKE in alerts else 0.0,
+            1.0 if _ALERT_NYDUS in alerts else 0.0,
+            1.0 if _ALERT_BUILDING_ATTACKED in alerts else 0.0,
+            1.0 if _ALERT_UNIT_ATTACKED in alerts else 0.0,
+            _clip01_c((spawn_x - self._x0) / self._extent),
+            _clip01_c((spawn_y - self._y0) / self._extent),
+            _log_norm_c(total_value, SCALE_MINERALS),
+            _log_norm_c(killed_units, SCALE_KILLED),
+            _log_norm_c(killed_structures, SCALE_KILLED),
+            _log_norm_c(collected_min, SCALE_VALUE_WIDE),
+            _log_norm_c(collected_ves, SCALE_VALUE_WIDE),
+            _log_norm_c(rate_min, 5000.0),
+            _log_norm_c(rate_ves, 5000.0),
+            _log_norm_c(apm, 1000.0),
+            _log_norm_c(n_effects, 8.0),
+            _log_norm_c(lost_value, SCALE_VALUE_WIDE),
+            _log_norm_c(spent_value, SCALE_VALUE_WIDE),
+        ], dtype=np.float32)
+
+    def _encode_upgrades(self) -> np.ndarray:
+        """``(NUM_UPGRADES,)`` multi-hot of researched upgrades, indexed by
+        ``UPGRADE_DICT`` (0 = an id the table does not know)."""
+        out = np.zeros((NUM_UPGRADES,), dtype=np.float32)
+        try:
+            upgrades = self.ai.state.upgrades
+        except Exception:
+            return out
+        for up in upgrades:
+            out[UPGRADE_DICT.get(getattr(up, "value", up), 0)] = 1.0
+        return out
