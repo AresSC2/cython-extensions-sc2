@@ -47,12 +47,14 @@ import numpy as np
 cimport numpy as cnp
 
 from libc.math cimport ceil, cos, floor, log, log1p, sin
+from s2clientprotocol.raw_pb2 import Unit as _RawUnit
 from sc2.constants import FakeEffectID
 from sc2.ids.ability_id import AbilityId
 from sc2.ids.buff_id import BuffId
 from sc2.ids.effect_id import EffectId
 from sc2.ids.unit_typeid import UnitTypeId
 from sc2.ids.upgrade_id import UpgradeId
+from sc2.unit import Unit
 from sc2.units import Units
 
 # -----------------------------------------------------------------------------
@@ -85,6 +87,9 @@ _FAKE_EFFECT_TYPE = {
     name: UNIT_TYPE_DICT.get(unit_type, 0)
     for unit_type, name in FakeEffectID.items()
 }
+# Raw unit types python-sc2 turns into state.effects; skipped as units.
+cdef frozenset _FAKE_EFFECT_UNITS = frozenset(FakeEffectID)
+cdef int _DISPLAY_PLACEHOLDER = 4  # raw_pb2.Placeholder: a planned building
 
 # -----------------------------------------------------------------------------
 # Layout constants.
@@ -790,8 +795,11 @@ class Features:
         cdef int th = target_spatial_size[0]
         cdef int tw = target_spatial_size[1]
         cdef double k
+        # Raw protos, not ai.all_units: frameworks rewrite that list (ares
+        # adds remembered enemies, drops spent creep tumors).
+        protos = self._raw_units()
         ent, ent_cat, pos, mask, tags, aux = self._encode_entities(
-            units=self.ai.all_units,
+            units=protos,
             max_units=MAX_ENTITIES,
             return_tags=True,
             effects=getattr(getattr(self.ai, "state", None), "effects", None),
@@ -806,7 +814,7 @@ class Features:
             entity_aux=aux,
             target_spatial_size=target_spatial_size,
         )
-        scalar = self._encode_scalar(n_effects=float(n_effects))
+        scalar = self._encode_scalar(n_effects=float(n_effects), protos=protos)
         return Observation(
             entity_features=np.expand_dims(ent, axis=0),
             entity_categorical=np.expand_dims(ent_cat, axis=0),
@@ -821,6 +829,18 @@ class Features:
     # ------------------------------------------------------------------
     # Entities
     # ------------------------------------------------------------------
+
+    def _raw_units(self):
+        """This step's unit protos from ``state.observation_raw``, as
+        python-sc2 lists them in ``all_units`` but without placeholders.
+        Blips and fake effects (in ``state.effects``) are skipped too."""
+        cdef list out = []
+        for p in self.ai.state.observation_raw.units:
+            if (p.is_blip or p.display_type == _DISPLAY_PLACEHOLDER
+                    or p.unit_type in _FAKE_EFFECT_UNITS):
+                continue
+            out.append(p)
+        return out
 
     def _encode_entities(
         self,
@@ -897,11 +917,13 @@ class Features:
         cdef int raw_type
         cdef int idx = 0
         for u in units:
-            proto = u._proto
+            # Exact type check: isinstance(proto, Unit) costs ~0.3 us, as
+            # protobuf's slow __class__ lookup runs when the check fails.
+            proto = u if type(u) is _RawUnit else u._proto
             raw_type = proto.unit_type
             st = type_cache.get(raw_type)
             if st is None:
-                st = self._type_statics(u)
+                st = self._type_statics(proto)
             tag = proto.tag
             tag_to_type[tag] = st[2]
             protos.append(proto)
@@ -1156,11 +1178,12 @@ class Features:
 
         return feats, cats, pos, mask, tags, aux
 
-    def _type_statics(self, u):
-        """``(speed, is_structure, type index, is_army)`` for ``u``'s type,
-        memoized in ``_type_cache`` (game data, fixed per game). Army = a
-        non-worker unit type that costs supply."""
-        raw_type = u._proto.unit_type
+    def _type_statics(self, proto):
+        """``(speed, is_structure, type index, is_army)`` for a raw unit
+        proto's type, memoized in ``_type_cache`` (game data, fixed per
+        game). Army = a non-worker unit type that costs supply."""
+        u = Unit(proto, self.ai)
+        raw_type = proto.unit_type
         try:
             speed = float(u.movement_speed)
         except Exception:
@@ -1421,9 +1444,12 @@ class Features:
     # Scalar / player state
     # ------------------------------------------------------------------
 
-    def _encode_scalar(self, n_effects: float = 0.0) -> np.ndarray:
-        """Global full-game vector; see ``SCALAR_FEATURE_NAMES``."""
+    def _encode_scalar(self, n_effects: float = 0.0, protos=None) -> np.ndarray:
+        """Global full-game vector; see ``SCALAR_FEATURE_NAMES``. Army and
+        enemy counts come from ``protos`` (default ``_raw_units()``)."""
         ai = self.ai
+        if protos is None:
+            protos = self._raw_units()
         cdef double loop = 0.0
         try:
             loop = float(ai.state.game_loop)
@@ -1449,25 +1475,22 @@ class Features:
         # larva, eggs or MULEs); type statics are memoized per game.
         cdef double n_army = 0.0
         cdef double army_hp = 0.0
+        cdef double n_enemy = 0.0
         cdef double enemy_hp = 0.0
         cdef dict type_cache = self._type_cache
-        try:
-            own = ai.units
-        except Exception:
-            own = ()
-        for u in own:
-            st = type_cache.get(u._proto.unit_type)
-            if st is None:
-                st = self._type_statics(u)
-            if st[3]:
-                n_army += 1.0
-                army_hp += u._proto.health + u._proto.shield
-        try:
-            enemies = ai.all_enemy_units
-        except Exception:
-            enemies = ()
-        for u in enemies:
-            enemy_hp += u._proto.health + u._proto.shield
+        cdef int alliance
+        for p in protos:
+            alliance = p.alliance
+            if alliance == 1:
+                st = type_cache.get(p.unit_type)
+                if st is None:
+                    st = self._type_statics(p)
+                if st[3]:
+                    n_army += 1.0
+                    army_hp += p.health + p.shield
+            elif alliance == 4:
+                n_enemy += 1.0
+                enemy_hp += p.health + p.shield
 
         race_self = [0.0, 0.0, 0.0, 0.0]
         race_enemy = [0.0, 0.0, 0.0, 0.0]
@@ -1534,7 +1557,7 @@ class Features:
             min(_len("gas_buildings") / 20.0, 1.0),
             min(_f("idle_worker_count") / 50.0, 1.0),
             min(n_army / 200.0, 1.0),
-            min(_len("all_enemy_units") / 200.0, 1.0),
+            min(n_enemy / 200.0, 1.0),
             _log_norm_c(army_hp, SCALE_HP_MASS),
             _log_norm_c(enemy_hp, SCALE_HP_MASS),
             *race_self,

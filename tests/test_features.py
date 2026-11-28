@@ -117,6 +117,27 @@ class TestFeatures:
         # tags line up with real rows
         assert len(set(obs.unit_tags)) == n  # tags unique per game
 
+    def test_reads_raw_observation(self, bot: BotAI, event_loop):
+        """Entities and enemy/army scalars come from observation_raw: edits
+        to all_units / all_enemy_units (ares memory units, dropped tumors)
+        change nothing, and placeholders are skipped."""
+        before = Features(bot).build_observation()
+        saved = bot.all_units, bot.all_enemy_units, bot.units
+        try:
+            bot.all_units = bot.all_enemy_units = bot.units = Units([], bot)
+            after = Features(bot).build_observation()
+        finally:
+            bot.all_units, bot.all_enemy_units, bot.units = saved
+        for name in ("entity_features", "entity_categorical", "entity_mask", "scalar"):
+            assert np.array_equal(getattr(before, name), getattr(after, name)), name
+        assert before.unit_tags == after.unit_tags
+
+        unit = bot.structures[0]
+        with _proto_values(unit, display_type=4):  # raw_pb2.Placeholder
+            obs = Features(bot).build_observation()
+        assert int(unit.tag) not in obs.unit_tags
+        assert obs.entity_mask.sum() == before.entity_mask.sum() - 1
+
     def test_numeric_ranges(self, bot: BotAI, event_loop):
         obs = Features(bot).build_observation()
         n = int(obs.entity_mask[0].sum())
