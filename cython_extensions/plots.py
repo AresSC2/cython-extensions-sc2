@@ -157,7 +157,8 @@ def plot_spatial(
     fig, axes = plt.subplots(nrows, ncols, figsize=figsize, squeeze=False)
     for k, ch in enumerate(idx):
         ax = axes[k // ncols][k % ncols]
-        im = ax.imshow(stack[ch], cmap=cmap, vmin=0.0, vmax=1.0, origin="upper")
+        # Row 0 is world y = playable bottom; "lower" matches the in-game view.
+        im = ax.imshow(stack[ch], cmap=cmap, vmin=0.0, vmax=1.0, origin="lower")
         ax.set_title(names[ch] if ch < len(names) else f"ch{ch}", fontsize=9)
         ax.set_xticks([])
         ax.set_yticks([])
@@ -209,11 +210,11 @@ def plot_entities(
                 plane,
                 cmap="terrain",
                 alpha=0.55,
-                origin="upper",
-                extent=(0, 1, 1, 0),
+                origin="lower",
+                extent=(0, 1, 0, 1),
             )
             ax.set_xlim(0, 1)
-            ax.set_ylim(1, 0)
+            ax.set_ylim(0, 1)
     for alliance in range(4):
         sel = valid & (cats[:, _EC_ALLIANCE] == alliance)
         if not sel.any():

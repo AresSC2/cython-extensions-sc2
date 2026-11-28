@@ -1,8 +1,9 @@
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 import numpy as np
 from sc2.bot_ai import BotAI
+from sc2.game_state import EffectData
 from sc2.unit import Unit
 from sc2.units import Units
 
@@ -18,6 +19,8 @@ NUM_ABILITIES: int
 NUM_BUFFS: int
 NUM_UNIT_TYPES: int
 NUM_UPGRADES: int
+NUM_EFFECT_TYPES: int  # len(EffectId), incl. 0 = unknown effect
+NUM_ENTITY_TYPES: int  # EC_TYPE vocabulary: unit types + effect types
 MAX_ENTITIES: int
 TARGET_SPATIAL_SIZE: tuple[int, int]
 ENTITY_NUM_DIM: int
@@ -76,11 +79,20 @@ class Observation:
         print(obs.scalar.shape)  # (1, 50)
     ```
 
+    Units come first, then one row per effect position (AlphaStar's
+    ``add_effects_to_units``). An effect row sets only x, y, radius, z,
+    type, alliance and owner. Its type is ``NUM_UNIT_TYPES + EffectId``
+    value, so embed the type column with ``NUM_ENTITY_TYPES`` rows.
+    python-sc2's fake effects (KD8 charge, parasitic bomb, force field) are
+    units in the raw API and keep their unit type. When rows run out, own
+    and allied units keep theirs first, then effects, then neutral and
+    enemy units.
+
     Attributes:
         entity_features: ``(1, MAX_ENTITIES, ENTITY_NUM_DIM)`` float32,
-            continuous per-unit state in ``[0, 1]``.
+            continuous per-entity state in ``[0, 1]``.
         entity_categorical: ``(1, MAX_ENTITIES, ENTITY_CAT_DIM)`` int64,
-            discrete per-unit state as embedding indices (``0`` = unknown).
+            discrete per-entity state as embedding indices (``0`` = unknown).
         entity_mask: ``(1, MAX_ENTITIES)`` float32, ``1.0`` for real rows.
         entity_positions: ``(1, MAX_ENTITIES, 2)`` float32 x, y normalised to
             the spatial grid: a unit sits in cell ``int(p * size)`` per axis.
@@ -88,7 +100,8 @@ class Observation:
             default), see ``SPATIAL_CHANNEL_NAMES``. Covers the playable area
             with one scale for both axes; the short side is zero-padded.
         scalar: ``(1, SCALAR_DIM)`` float32, see ``SCALAR_FEATURE_NAMES``.
-        unit_tags: Game tag per entity row, ``len <= MAX_ENTITIES``.
+        unit_tags: Game tag per unit row. Effect rows follow, from
+            ``len(unit_tags)`` up to the mask count.
     """
 
     entity_features: np.ndarray
@@ -142,14 +155,20 @@ class Features:
         """
         ...
     def _encode_entities(
-        self, units: Units, max_units: int, return_tags: bool = False
+        self,
+        units: Units,
+        max_units: int,
+        return_tags: bool = False,
+        effects: Optional[Iterable[EffectData]] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[List[int]], np.ndarray]:
-        """Encode the visible entity set.
+        """Encode the visible entity set: units, then effect rows.
 
         Returns:
             ``(features, categorical, positions, mask, tags, aux)`` where
-            ``aux`` is a ``(n, 4)`` float32 helper of ``[hp_raw, alliance,
-            selected, has_buff]`` reused by the spatial scatter.
+            ``tags`` covers the unit rows only and
+            ``aux`` is a ``(len(units), 6)`` float32 helper of ``[hp_raw,
+            alliance, selected, has_buff, x, y]`` for every unit (not capped),
+            used by the spatial unit planes.
         """
         ...
     def _playable_rect(self) -> tuple[int, int, int, int]:
@@ -159,20 +178,20 @@ class Features:
         """Resampling frame for a ``(th, tw)`` grid, built once per size."""
         ...
     def _spawn_xy(self) -> tuple[float, float]:
-        """Start location in map units (camera proxy)."""
+        """Start location in map units."""
         ...
     def _encode_spatial(
         self,
-        entity_positions: np.ndarray,
-        entity_mask: np.ndarray,
         entity_aux: np.ndarray,
         target_spatial_size: tuple[int, int] = TARGET_SPATIAL_SIZE,
     ) -> Tuple[np.ndarray, int]:
         """Build the ``(C, H, W)`` map stack; see ``SPATIAL_CHANNEL_NAMES``.
 
+        Unit planes are drawn from ``entity_aux`` (every unit, not capped).
+
         Returns:
-            ``(stack, n_effects)`` with the count of persistent-effect
-            objects drawn onto the effect plane.
+            ``(stack, n_effects)`` with the count of damaging effects drawn
+            onto the effect plane.
         """
         ...
     def _encode_scalar(self, n_effects: float = ...) -> np.ndarray:

@@ -4,7 +4,10 @@
 Three modalities, collected from a ``python-sc2`` ``BotAI`` instance:
 
 * **entities** — one flat set of up to ``MAX_ENTITIES`` visible units
-  (self, ally, neutral, enemy). Continuous state lives in
+  (self, ally, neutral, enemy) followed by one row per effect position
+  (storms, scans, force fields, ...; ``EC_TYPE >= NUM_UNIT_TYPES`` except
+  python-sc2's fake effects, which keep their raw unit type as in
+  AlphaStar). Continuous state lives in
   ``entity_features`` (ratios / log-scales in ``[0, 1]``); discrete state
   lives in ``entity_categorical`` as integer indices (``0`` = none/unknown)
   meant to be embedded downstream. This mirrors the AlphaStar raw
@@ -42,8 +45,10 @@ import numpy as np
 cimport numpy as cnp
 
 from libc.math cimport ceil, cos, floor, log, log1p, sin
+from sc2.constants import FakeEffectID
 from sc2.ids.ability_id import AbilityId
 from sc2.ids.buff_id import BuffId
+from sc2.ids.effect_id import EffectId
 from sc2.ids.unit_typeid import UnitTypeId
 from sc2.ids.upgrade_id import UpgradeId
 from sc2.units import Units
@@ -67,6 +72,17 @@ NUM_ABILITIES = len(ABILITY_IDS) + 1
 NUM_BUFFS = len(BUFF_IDS) + 1
 NUM_UNIT_TYPES = len(UNIT_TYPE_IDS) + 1
 NUM_UPGRADES = len(UPGRADE_IDS) + 1
+# Effects are entity rows too (AlphaStar's add_effects_to_units): their
+# EC_TYPE is NUM_UNIT_TYPES + EffectId value (NUM_UNIT_TYPES itself = an
+# effect id this table does not know), so the type embedding needs
+# NUM_ENTITY_TYPES rows. python-sc2's fake effects (KD8 charge, parasitic
+# bomb, force field) are units in the raw API and keep their unit type.
+NUM_EFFECT_TYPES = len(EffectId)
+NUM_ENTITY_TYPES = NUM_UNIT_TYPES + NUM_EFFECT_TYPES
+_FAKE_EFFECT_TYPE = {
+    name: UNIT_TYPE_DICT.get(unit_type, 0)
+    for unit_type, name in FakeEffectID.items()
+}
 
 # -----------------------------------------------------------------------------
 # Layout constants.
@@ -99,7 +115,7 @@ cdef int EN_ENGAGED = 20
 cdef int EN_ORDER_PROGRESS = 21  # first order progress in [0, 1]
 cdef int EN_MINED = 22  # log-norm mined resources (initial - current)
 cdef int EN_DETECT = 23  # log-norm detect_range / 16
-cdef int EN_POS_Z = 24  # clip(pos.z / 16)
+cdef int EN_POS_Z = 24  # clip((pos.z + 16) / 32): same scale as "height"
 ENTITY_NUM_DIM = 25
 
 # Entity categorical columns (integer indices, 0 = none/unknown).
@@ -130,7 +146,7 @@ cdef int EC_OWNER = 23  # proto.owner capped to 0-15 (e.g. neutral ~= 15)
 ENTITY_CAT_DIM = 24
 
 SPATIAL_CHANNEL_NAMES = [
-    "height",          # 0: min-max normalised terrain height
+    "height",          # 0: terrain height byte / 255 (world z = 32 * v - 16)
     "pathable",        # 1: pathable share of cell (refreshed every step)
     "placement",       # 2: buildable share of cell (start-of-game grid)
     "playable",        # 3: share of cell inside the playable area
@@ -147,11 +163,11 @@ SPATIAL_CHANNEL_NAMES = [
     "hp_enemy",        # 14: log hp+shield mass of enemy units
     "selected",        # 15: selected-units density
     "unit_buffs",      # 16: density of units carrying buffs
-    "spawn",           # 17: start-location marker (camera proxy)
-    "effects",         # 18: log density of persistent-effect circles
-                       #     (storms, biles, nukes, liberator zones).
-                       #     Nearly all such effects damage both sides,
-                       #     so no alliance split: this plane means danger.
+    "spawn",           # 17: own start-location marker (fixed per game)
+    "effects",         # 18: log density of effect zones that can hit own
+                       #     units: storms, nukes, biles, blinding clouds
+                       #     from anyone; enemy liberator zones, lurker
+                       #     spines, KD8 charges, parasitic bombs.
 ]
 NUM_SPATIAL_CHANNELS = len(SPATIAL_CHANNEL_NAMES)
 
@@ -193,8 +209,8 @@ SCALAR_FEATURE_NAMES = [
     "upgrade_hash_7",
     "alerts_count",         # 35: log1p(n) / log1p(8)
     "alert_severity",       # 36: max alert id / 25, clipped
-    "spawn_x",              # 37: start-location x (camera proxy)
-    "spawn_y",              # 38: start-location y (camera proxy)
+    "spawn_x",              # 37: start-location x (same frame as EN_X)
+    "spawn_y",              # 38: start-location y (same frame as EN_Y)
     "score_total",          # 39: log total value / log1p(20000)
     "killed_units",         # 40: log killed unit value / log1p(10000)
     "killed_structures",    # 41: log killed structure value / log1p(10000)
@@ -203,7 +219,7 @@ SCALAR_FEATURE_NAMES = [
     "collection_rate_min",  # 44: log / log1p(5000)
     "collection_rate_ves",  # 45: log / log1p(5000)
     "apm",                  # 46: log current apm / log1p(1000)
-    "effect_count",         # 47: log1p(n persistent effects) / log1p(8)
+    "effect_count",         # 47: log1p(n "effects" plane zones) / log1p(8)
     "lost_value",           # 48: log lost minerals+vespene / log1p(50000)
     "spent_value",          # 49: log spent minerals+vespene / log1p(50000)
 ]
@@ -224,7 +240,6 @@ cdef double SCALE_BUFF_DURATION = 60.0
 cdef double SCALE_CARGO = 8.0
 cdef double SCALE_SPAWN_RADIUS = 4.0
 cdef double SCALE_DETECT = 16.0
-cdef double SCALE_POS_Z = 16.0
 cdef double SCALE_ORDER_LENGTH = 8.0
 cdef double SCALE_KILLED = 10000.0
 cdef double SCALE_VALUE_WIDE = 50000.0
@@ -547,7 +562,6 @@ cdef void _accumulate_unit_planes(
     const cnp.float32_t[:, :] playable,
     cnp.uint8_t[:, ::1] done,
     const cnp.float32_t[:, :] pos,
-    const cnp.float32_t[:] mask,
     const cnp.float32_t[:, :] aux,
     double count_denom,
     double hp_denom,
@@ -556,8 +570,9 @@ cdef void _accumulate_unit_planes(
 
     ``planes`` are the ten unit channels in ``SPATIAL_CHANNEL_NAMES`` order
     (rel_self, rel_ally, rel_neutral, rel_enemy, density_self,
-    density_enemy, hp_self, hp_enemy, selected, unit_buffs); ``aux`` rows
-    are ``[hp_raw, alliance, selected, has_buff]``; ``done`` is a zeroed
+    density_enemy, hp_self, hp_enemy, selected, unit_buffs). Every row is a
+    unit: ``pos`` holds grid-normalised x, y and ``aux`` rows start with
+    ``[hp_raw, alliance, selected, has_buff]``; ``done`` is a zeroed
     scratch grid.
 
     These planes are PySC2-style map inputs (counts, hp mass, presence) —
@@ -573,8 +588,6 @@ cdef void _accumulate_unit_planes(
     cdef int i, gx, gy, a
     cdef float hp
     for i in range(n):
-        if mask[i] <= 0.5:
-            continue
         gx = _grid_index(pos[i, 0], w)
         gy = _grid_index(pos[i, 1], h)
         if playable[gy, gx] <= 0.0:
@@ -600,8 +613,6 @@ cdef void _accumulate_unit_planes(
         if aux[i, 3] > 0.5:
             planes[9, gy, gx] += 1.0  # unit_buffs
     for i in range(n):
-        if mask[i] <= 0.5:
-            continue
         gx = _grid_index(pos[i, 0], w)
         gy = _grid_index(pos[i, 1], h)
         if playable[gy, gx] <= 0.0 or done[gy, gx]:
@@ -623,6 +634,46 @@ cdef inline int _alliance_idx(int alliance) noexcept nogil:
     if a > 3:
         return 3
     return a
+
+
+cdef int _effect_type_idx(object ident):
+    """EC_TYPE of an effect row: ``ident`` is an ``EffectId``, or the name
+    of a python-sc2 fake effect."""
+    if isinstance(ident, str):
+        return _FAKE_EFFECT_TYPE.get(ident, NUM_UNIT_TYPES)
+    cdef int v = getattr(ident, "value", 0)
+    if 0 < v < NUM_EFFECT_TYPES:
+        return NUM_UNIT_TYPES + v
+    return NUM_UNIT_TYPES
+
+
+# Effects drawn on the effects plane: zones that can damage (or, for
+# blinding cloud, disable) the observing player's units. Friendly-fire
+# zones count whoever cast them; enemy-only zones count only when the enemy
+# cast them (DI-Star likewise skips its own liberator zones / lurker
+# spines). Scanner sweep, guardian shield, force field and time warp are not
+# danger and stay off the plane; every effect is an entity row regardless.
+# KD8 / parasitic bomb are python-sc2 fake effects.
+_FRIENDLY_FIRE_EFFECTS = frozenset({
+    "PSISTORMPERSISTENT", "NUKEPERSISTENT", "RAVAGERCORROSIVEBILECP",
+    "BLINDINGCLOUDCP",
+})
+_ENEMY_ONLY_EFFECTS = frozenset({
+    "LIBERATORTARGETMORPHDELAYPERSISTENT", "LIBERATORTARGETMORPHPERSISTENT",
+    "LURKERMP", "KD8CHARGE", "PARASITICBOMB",
+})
+
+
+cdef bint _is_danger_effect(object eff):
+    """True when ``eff`` (python-sc2 ``EffectData``) can hit own units."""
+    try:
+        ident = eff.id
+    except Exception:
+        return False
+    name = getattr(ident, "name", ident)  # EffectId enum, or str for fakes
+    if name in _FRIENDLY_FIRE_EFFECTS:
+        return True
+    return name in _ENEMY_ONLY_EFFECTS and bool(getattr(eff, "is_enemy", False))
 
 
 cdef inline int _race_slot(object race):
@@ -684,7 +735,8 @@ class Observation:
     - ``spatial``: ``(1, NUM_SPATIAL_CHANNELS, H, W)`` float32, 128x128 by
       default
     - ``scalar``: ``(1, SCALAR_DIM)`` float32, see ``SCALAR_FEATURE_NAMES``
-    - ``unit_tags``: game tag per entity row
+    - ``unit_tags``: game tag per unit row; effect rows follow the units
+      (rows ``len(unit_tags)`` up to the mask count)
     """
 
     entity_features: np.ndarray
@@ -712,19 +764,14 @@ class Features:
         self.map_width: float = float(self.ai.game_info.map_size[0])
         self.map_height: float = float(self.ai.game_info.map_size[1])
 
-        height_raw = np.asarray(
-            self.ai.game_info.terrain_height.data_numpy, dtype=np.float32
+        # Absolute height, raw byte / 255 as in AlphaStar: the same value
+        # means the same height on every map, and world z = 32 * v - 16,
+        # which EN_POS_Z mirrors.
+        self.height_np = (
+            _u8_grid(self.ai.game_info.terrain_height, self.map_width,
+                     self.map_height, "terrain_height").astype(np.float32)
+            / np.float32(255.0)
         )
-        height_np = np.asarray(
-            _ensure_hw_grid(height_raw, self.map_width, self.map_height,
-                            "terrain_height"),
-            dtype=np.float32,
-        )
-        h_min = float(height_np.min())
-        h_span = float(height_np.max() - height_np.min())
-        if h_span < 1e-6:
-            h_span = 1e-6
-        self.height_np = (height_np - h_min) / h_span
 
         self.placement_np = np.asarray(
             _ensure_hw_grid(
@@ -763,6 +810,7 @@ class Features:
             units=self.ai.all_units,
             max_units=MAX_ENTITIES,
             return_tags=True,
+            effects=getattr(getattr(self.ai, "state", None), "effects", None),
         )
         # Entity x/y are size-independent; rescale them to this grid so a
         # unit sits in cell int(p * size) on each axis. Square grids are
@@ -771,8 +819,6 @@ class Features:
             k = self._extent * (<_Frame>self._frame(th, tw)).scale
             pos = pos * np.array([k / tw, k / th], dtype=np.float32)
         spatial, n_effects = self._encode_spatial(
-            entity_positions=pos,
-            entity_mask=mask,
             entity_aux=aux,
             target_spatial_size=target_spatial_size,
         )
@@ -796,18 +842,60 @@ class Features:
         units: Units,
         max_units: int,
         return_tags: bool = False,
+        effects=None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[List[int]], np.ndarray]:
         """Encode the visible entity set.
 
-        Returns ``(features, categorical, positions, mask, tags, aux)`` where
-        ``aux`` is a ``(n, 4)`` float32 helper of ``[hp_raw, alliance,
-        selected, has_buff]`` reused by the spatial scatter so per-unit
-        python state is only extracted once.
+        Returns ``(features, categorical, positions, mask, tags, aux)``.
+        Unit rows come first (``tags[i]`` is row ``i``'s tag), then one row
+        per effect position. Slots go to own and allied units, then
+        effects, then neutral and enemy units.
+        ``aux`` is a ``(len(units), 6)`` float32 helper of ``[hp_raw,
+        alliance, selected, has_buff, x, y]`` for *every* unit in entity
+        order (not capped at ``max_units``), so the spatial unit planes see
+        units that did not fit the entity list. ``x, y`` match
+        ``EN_X, EN_Y``.
         """
         # x/y frame: playable-area origin, divided by its longer side.
         cdef double x0 = self._x0
         cdef double y0 = self._y0
         cdef double extent = self._extent
+
+        # Effect rows, as AlphaStar's add_effects_to_units: one per effect
+        # position. z is the terrain height there (effects carry no z).
+        # Sorted because state.effects is a set of objects (unstable order).
+        cdef list eff_rows = []
+        cdef const cnp.float32_t[:, :] hgt = self.height_np
+        cdef int hh = hgt.shape[0]
+        cdef int hw = hgt.shape[1]
+        cdef int etype, ealliance, eowner, gx, gy
+        cdef double er, wx, wy
+        for eff in effects or ():
+            try:
+                etype = _effect_type_idx(eff.id)
+                alli = eff.alliance
+                ealliance = _alliance_idx(getattr(alli, "value", alli))
+                er = float(eff.radius)
+                points = eff.positions
+            except Exception:
+                continue
+            try:
+                eowner = int(eff.owner)
+            except Exception:
+                eowner = 0
+            eowner = 0 if eowner < 0 else (15 if eowner > 15 else eowner)
+            for p in points:
+                wx = p.x
+                wy = p.y
+                gx = min(max(<int>wx, 0), hw - 1)
+                gy = min(max(<int>wy, 0), hh - 1)
+                eff_rows.append((
+                    etype, ealliance, eowner,
+                    _clip01_c((wx - x0) / extent),
+                    _clip01_c((wy - y0) / extent),
+                    er, hgt[gy, gx],
+                ))
+        eff_rows.sort()
 
         # One priming pass: tag map for order resolution plus per-type
         # statics. movement_speed chains two objects and is_structure scans
@@ -859,7 +947,16 @@ class Features:
             ),
         )
         cdef int n_total = len(ordered)
-        cdef int n = n_total if n_total < max_units else max_units
+        # Slots: own + allied units (sorted first), then effects, then the
+        # rest. n_eff effect rows follow the first n units of `ordered`.
+        cdef int n_friendly = 0
+        cdef int n_eff = len(eff_rows)
+        if n_eff:
+            while (n_friendly < n_total and n_friendly < max_units
+                   and _alliance_idx(ordered[n_friendly]._proto.alliance) < 2):
+                n_friendly += 1
+            n_eff = min(n_eff, max_units - n_friendly)
+        cdef int n = min(n_total, max_units - n_eff)
 
         cdef cnp.ndarray[cnp.float32_t, ndim=2] feats = np.zeros(
             (max_units, ENTITY_NUM_DIM), dtype=np.float32
@@ -871,9 +968,9 @@ class Features:
             (max_units, 2), dtype=np.float32
         )
         cdef cnp.ndarray[cnp.float32_t, ndim=2] aux = np.zeros(
-            (max_units, 4), dtype=np.float32
+            (n_total, 6), dtype=np.float32
         )
-        mask = _build_mask(n, max_units)
+        mask = _build_mask(n + n_eff, max_units)
         cdef list tags = [] if return_tags else None
 
         cdef int i
@@ -1075,7 +1172,7 @@ class Features:
             feats[i, EN_ORDER_PROGRESS] = _clip01_c(order_progress)
             feats[i, EN_MINED] = _log_norm_c(mined, SCALE_RESOURCE_CONTENTS)
             feats[i, EN_DETECT] = _log_norm_c(detect_range, SCALE_DETECT)
-            feats[i, EN_POS_Z] = _clip01_c(pos_z / SCALE_POS_Z)
+            feats[i, EN_POS_Z] = _clip01_c((pos_z + 16.0) / 32.0)
 
             cats[i, EC_TYPE] = UNIT_TYPE_DICT.get(raw_type, 0)
             cats[i, EC_ALLIANCE] = alliance
@@ -1108,9 +1205,36 @@ class Features:
             aux[i, 1] = alliance
             aux[i, 2] = cats[i, EC_SELECTED]
             aux[i, 3] = 1.0 if n_buffs > 0 else 0.0
+            aux[i, 4] = feats[i, EN_X]
+            aux[i, 5] = feats[i, EN_Y]
 
             if return_tags:
                 tags.append(proto.tag)
+
+        # Units past the entity cap: only what the spatial planes need.
+        for i in range(n, n_total):
+            proto = ordered[i]._proto
+            aux[i, 0] = proto.health + proto.shield
+            aux[i, 1] = _alliance_idx(proto.alliance)
+            aux[i, 2] = 1.0 if proto.is_selected else 0.0
+            aux[i, 3] = 1.0 if len(proto.buff_ids) > 0 else 0.0
+            aux[i, 4] = _clip01_c((proto.pos.x - x0) / extent)
+            aux[i, 5] = _clip01_c((proto.pos.y - y0) / extent)
+
+        # Effect rows after the units: type, alliance, owner, x/y, radius
+        # (same scale as units) and z; everything else stays 0.
+        cdef double ex, ey, ez
+        for i in range(n_eff):
+            etype, ealliance, eowner, ex, ey, er, ez = eff_rows[i]
+            feats[n + i, EN_X] = ex
+            feats[n + i, EN_Y] = ey
+            feats[n + i, EN_RADIUS] = _log_norm_c(er, 4.0)
+            feats[n + i, EN_POS_Z] = ez
+            cats[n + i, EC_TYPE] = etype
+            cats[n + i, EC_ALLIANCE] = ealliance
+            cats[n + i, EC_OWNER] = eowner
+            pos[n + i, 0] = ex
+            pos[n + i, 1] = ey
 
         return feats, cats, pos, mask, tags, aux
 
@@ -1188,8 +1312,7 @@ class Features:
         return fr
 
     def _spawn_xy(self) -> tuple[float, float]:
-        """Start location in map units (camera proxy — python-sc2 exposes
-        no live camera). Falls back to map centre."""
+        """Start location in map units. Falls back to map centre."""
         for candidate in (
             getattr(self.ai, "start_location", None),
             getattr(getattr(self.ai, "game_info", None),
@@ -1206,24 +1329,18 @@ class Features:
         except Exception:
             return self.map_width / 2.0, self.map_height / 2.0
 
-    def _encode_spatial(
-        self,
-        entity_positions: np.ndarray,
-        entity_mask: np.ndarray,
-        entity_aux: np.ndarray,
-        target_spatial_size: tuple[int, int] = TARGET_SPATIAL_SIZE,
-    ) -> tuple:
+    def _encode_spatial(self, entity_aux, target_spatial_size=TARGET_SPATIAL_SIZE):
         """Build the ``(C, H, W)`` map stack; see ``SPATIAL_CHANNEL_NAMES``.
 
         Grids are cropped to the playable area and area-averaged onto the
         target size with one scale for both axes (see ``_frame``); unit and
         disc planes are drawn straight onto the target grid in that frame.
-        ``entity_positions`` must already be normalised to this grid (as
-        ``build_observation`` does): a unit sits in cell ``int(p * size)``.
+        Unit planes come from ``entity_aux`` (every unit, see
+        ``_encode_entities``), so they do not depend on the entity cap; a
+        unit sits in the same cell ``entity_positions`` points to.
 
         Returns ``(stack, n_effects)`` where the count is the number of
-        persistent-effect objects (storms, biles, nukes, ...) drawn onto
-        the effect plane.
+        damaging effects drawn onto the effect plane.
         """
         cdef int th = int(target_spatial_size[0])
         cdef int tw = int(target_spatial_size[1])
@@ -1279,14 +1396,20 @@ class Features:
             _splat_disc(st[6], playable, (pos.x - x0) * s, (pos.y - y0) * s,
                         source.radius * s)
 
-        # -- units (7-16): summed entity mass, log-normalised per cell -----------
+        # -- units (7-16): summed mass of every unit, log-normalised per cell ---
+        aux = np.asarray(entity_aux, dtype=np.float32)
+        grid_pos = aux[:, 4:6]
+        if th != tw:
+            # Same float32 rescale as build_observation's entity_positions,
+            # so plane cells and scatter cells agree exactly.
+            k = self._extent * s
+            grid_pos = grid_pos * np.array([k / tw, k / th], dtype=np.float32)
         _accumulate_unit_planes(
             st[7:17],
             playable,
             np.zeros((th, tw), dtype=np.uint8),
-            np.asarray(entity_positions, dtype=np.float32),
-            np.asarray(entity_mask, dtype=np.float32),
-            np.asarray(entity_aux, dtype=np.float32),
+            grid_pos,
+            aux,
             LOG_DENSITY,
             LOG_CELL_HP,
         )
@@ -1296,10 +1419,8 @@ class Features:
         _splat_disc(st[17], playable, (spawn_x - x0) * s, (spawn_y - y0) * s,
                     SCALE_SPAWN_RADIUS * s)
 
-        # -- effects (18): persistent effects (storms, biles, nukes, ...) --------
-        # Radius-aware additive discs. No alliance split: nearly all such
-        # effects damage both sides, so this plane means danger, whoever
-        # cast it.
+        # -- effects (18): damage zones that can hit own units ------------------
+        # Radius-aware additive discs; see _is_danger_effect for the filter.
         cdef int n_effects = 0
         cdef double eff_radius, r_t, px, py
         try:
@@ -1309,6 +1430,8 @@ class Features:
         except Exception:
             effects = []
         for eff in effects:
+            if not _is_danger_effect(eff):
+                continue
             try:
                 eff_radius = float(getattr(eff, "radius", 0.0))
             except Exception:
